@@ -1,0 +1,24 @@
+# Copy to .github/workflows/lf_review_bot.yml.
+# Reviews every commit in a pull request and posts one comment-only review to it.
+name: lf-review-bot
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # self-hosted: GitHub's own runners cannot reach the vLLM server on the lab network
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Review the PR's commits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 review_bot/lf_review_bot.py --post-pr ${{ github.event.pull_request.number }} --llm vllm --yes
