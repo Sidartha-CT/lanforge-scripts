@@ -73,7 +73,27 @@ for another repo. The default is `$GITHUB_REPOSITORY`, or else the `origin` remo
 | `--url URL` / `--model NAME` | another vLLM server or model |
 | `--min-severity info` | show everything; default `warn` shows `warn` and `block` |
 
-## 4. The static checks
+## 4. Credentials and defaults
+
+Put keys, URLs and your default model in `review_bot/.env`, next to the bot. This folder's
+`.gitignore` keeps `.env` out of git, so your keys are never pushed. To use another file, set
+`LF_REVIEW_CREDS=/path/file`.
+
+```bash
+# KEY=VALUE, one per line; a variable already exported in your shell wins
+LF_REVIEW_LLM=vllm             # default --llm
+LF_REVIEW_URL=                 # another vLLM / OpenAI-style server
+VLLM_API_KEY=                  # only if your vLLM server needs one
+XKIRO_API_KEY=
+ANTHROPIC_API_KEY=             # --llm anthropic (or `ant auth login`)
+OLLAMA_HOST=                   # --llm ollama, default http://localhost:11434
+GITHUB_TOKEN=                  # --post-pr --yes from your machine
+```
+
+Run `chmod 600 review_bot/.env`; the bot warns if other users can read the file.
+Claude Code needs no key here: log in once by running `claude`. GitHub Actions needs no file at all.
+
+## 5. The static checks
 
 These run on every review, model or not. Severity decides what happens:
 
@@ -121,7 +141,7 @@ Branch checks (`--pr-to` only):
 The model also checks the rules that need judgement: C06, P06, P11, P13–P15 and
 L06–L09. The rule book has the reasoning and the source comments for every rule.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 - **`model review off: ...`** The model could not be used, so only the static checks ran. Check that
   `curl http://10.28.3.173:8000/v1/models` answers.

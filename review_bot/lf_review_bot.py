@@ -1186,7 +1186,27 @@ def review_pull_request(args) -> int:
     return 0
 
 
+CREDS_FILE = Path(os.environ.get("LF_REVIEW_CREDS", HERE / ".env"))  # next to this script; .gitignore keeps it out of git
+
+
+def load_creds(path: Path = CREDS_FILE) -> None:
+    """Read KEY=VALUE lines (keys, URLs, defaults) into the environment; a variable already set in the shell wins."""
+    if not path.is_file():
+        return
+    if path.stat().st_mode & 0o077:
+        print(f"lf_review_bot: {path} can be read by other users; run: chmod 600 {path}", file=sys.stderr)
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        value = value.strip().strip("\"'")
+        if value:
+            os.environ.setdefault(key.strip(), value)
+
+
 def main(argv=None) -> int:
+    load_creds()
     args = build_parser().parse_args(argv)
     if not args.base_url:
         args.base_url = os.environ.get("LF_REVIEW_URL") or (
