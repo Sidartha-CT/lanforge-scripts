@@ -55,6 +55,11 @@
     python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1   --group_name grp3 --file_name g219 --profile_name Open5
      --device_csv_name device.csv --server_ip 192.168.204.60
 
+    EXAMPLE-11:
+    Command Line Interface to mark a client FAIL when its average RTT is above 50 ms (or it gets no replies)
+    python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1 --max_avg_rtt 50
+    --use_default_config
+
     SCRIPT_CLASSIFICATION : Test
 
     SCRIPT_CATEGORIES: Performance, Functional, Report Generation
@@ -1916,6 +1921,11 @@ effectively over the network and pinpoint potential issues affecting connectivit
         python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1   --group_name grp3 --file_name g219 --profile_name Open5
         --device_csv_name device.csv --server_ip 192.168.204.60
 
+        EXAMPLE-11:
+        Command Line Interface to mark a client FAIL when its average RTT is above 50 ms (or it gets no replies)
+        python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1 --max_avg_rtt 50
+        --use_default_config
+
         SCRIPT_CLASSIFICATION : Test
 
         SCRIPT_CATEGORIES: Performance, Functional, Report Generation
@@ -2048,12 +2058,17 @@ effectively over the network and pinpoint potential issues affecting connectivit
     parser.add_argument("--client_cert", type=str, default='[BLANK]', help='Specify the client certificate file name')
     parser.add_argument("--pk_passwd", type=str, default='[BLANK]', help='Specify the password for the private key')
     parser.add_argument("--pac_file", type=str, default='[BLANK]', help='Specify the pac file name')
-    parser.add_argument('--expected_passfail_value', help='Enter the expected packet loss', default=None)
-    parser.add_argument('--device_csv_name', type=str, help='Enter the csv name to store expected values', default=None)
+    parser.add_argument('--expected_passfail_value', default=None,
+                        help='largest packet loss allowed per real client, in percent (for example 3). '
+                             'Cannot be used with --device_csv_name')
+    parser.add_argument('--device_csv_name', type=str, default=None,
+                        help='CSV file with a per-device packet loss limit, in percent: columns DeviceList and '
+                             'PingPacketLoss %%. Devices not in the file get 10%%')
     parser.add_argument('--max_avg_rtt', type=float, default=None,
                         help='largest average RTT allowed per client, in ms (for example 50). Clients above it, '
                              'or with no replies, are marked FAIL in the RTT Status column of the report')
-    parser.add_argument('--wait_time', type=int, help="Enter the maximum wait time for configurations to apply", default=60)
+    parser.add_argument('--wait_time', type=int, default=60,
+                        help="longest wait for the Wi-Fi configuration to apply to the devices, in seconds (default: 60)")
     parser.add_argument('--wifi_analysis', '--wifi-analysis',
                         dest='wifi_analysis',
                         action='store_true',
