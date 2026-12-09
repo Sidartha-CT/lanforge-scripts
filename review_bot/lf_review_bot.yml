@@ -1,0 +1,56 @@
+# Copy to .github/workflows/lf_review_bot.yml.
+# On every PR push: the same review as `--pr-to` (static checks + an Xkiro model review), posted to the PR
+# as one comment-only review with inline comments. The review is also in the run's summary page and saved
+# as an artifact (review_bot/reports/pr-<N>.md).
+#
+# Setup: add the repo secret XKIRO_API_KEY (Settings -> Secrets and variables -> Actions -> New repository
+# secret). GITHUB_TOKEN is created by GitHub for each run; nothing to add for it.
+name: lf-review-bot
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# Only what posting a review needs: read the code, write PR reviews.
+permissions:
+  contents: read
+  pull-requests: write
+
+# A new push to the same PR cancels the review of the older push.
+concurrency:
+  group: lf-review-bot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest  # Xkiro is a public API, so GitHub's own runners work
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # the bot needs the history to find each commit and the merge base
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Review the PR and post it
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          XKIRO_API_KEY: ${{ secrets.XKIRO_API_KEY }}  # masked in logs; never echo it
+        run: >
+          python3 review_bot/lf_review_bot.py --post-pr ${{ github.event.pull_request.number }}
+          --llm xkiro --yes --report review_bot/reports/pr-${{ github.event.pull_request.number }}.md
+
+      - name: Show the review on the run's summary page
+        if: always()
+        run: cat review_bot/reports/pr-*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Keep the review as an artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lf-review-pr-${{ github.event.pull_request.number }}
+          path: review_bot/reports/
+          if-no-files-found: ignore

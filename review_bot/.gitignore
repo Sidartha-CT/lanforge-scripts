@@ -1,0 +1,3 @@
+# keys and local review reports never go into git
+.env
+reports/
