@@ -76,13 +76,14 @@ REVIEW_SCHEMA = {
                 "properties": {
                     "file": {"type": "string"},
                     "line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                     "rule_id": {"type": "string"},
                     "severity": {"type": "string", "enum": ["block", "warn", "info"]},
                     "lens": {"type": "string"},
                     "message": {"type": "string"},
                     "suggestion": {"type": "string"},
                 },
-                "required": ["file", "line", "rule_id", "severity", "lens", "message", "suggestion"],
+                "required": ["file", "line", "end_line", "rule_id", "severity", "lens", "message", "suggestion"],
                 "additionalProperties": False,
             },
         },
@@ -103,6 +104,12 @@ class Finding:
     suggestion: str = ""
     source: str = "static"
     lens: str = ""
+    end_line: int = 0  # last line of a block the finding is about; 0 for a one-line finding
+
+    @property
+    def anchor(self) -> int:
+        """The line a comment hangs under: the last line of its range."""
+        return max(self.line, self.end_line)
 
 
 @dataclass
@@ -312,6 +319,31 @@ def _has_docstring(content: list, def_line: int) -> bool:
     return False
 
 
+def _block_end(content: list, n: int) -> int:
+    """Last line of the indented block that line N opens (for example the body of an `except:`)."""
+    indent = len(content[n - 1]) - len(content[n - 1].lstrip())
+    last = n
+    for m in range(n + 1, len(content) + 1):
+        text = content[m - 1]
+        if not text.strip():
+            continue
+        if len(text) - len(text.lstrip()) <= indent:
+            break
+        last = m
+    return last
+
+
+def _signature_end(content: list, n: int) -> int:
+    """Last line of the `def` signature that starts on line N."""
+    depth = 0
+    for m in range(n, len(content) + 1):
+        code = _code_part(content[m - 1])
+        depth += code.count("(") - code.count(")")
+        if depth <= 0 and code.rstrip().endswith(":"):
+            return m
+    return n
+
+
 def check_python(f: FileDiff, findings: list) -> None:
     add = f.added
     if not add:
@@ -320,18 +352,22 @@ def check_python(f: FileDiff, findings: list) -> None:
     main_lines = _main_block_lines(f.content)
     str_lines = _string_lines(f.content)
 
-    def report(line, rule, sev, msg, fix=""):
-        findings.append(Finding(f.path, line, rule, sev, msg, fix))
+    def report(line, rule, sev, msg, fix="", end=0):
+        findings.append(Finding(f.path, line, rule, sev, msg, fix, end_line=end if end > line else 0))
+        return findings[-1]
 
     # LF-C04: whitespace-only hunks mixed with logic hunks
     ws = [h for h in f.hunks if h.whitespace_only()]
     logic = [h for h in f.hunks if (h.added or h.removed) and not h.whitespace_only()]
     if ws and logic:
-        report(ws[0].added[0][0] if ws[0].added else ws[0].new_start, "LF-C04", "warn",
+        ws_added = ws[0].added
+        report(ws_added[0][0] if ws_added else ws[0].new_start, "LF-C04", "warn",
                f"{len(ws)} whitespace-only hunk(s) mixed with {len(logic)} logic hunk(s) in this file",
-               "commit the whitespace/formatting changes separately (git add -p)")
+               "commit the whitespace/formatting changes separately (git add -p)",
+               end=ws_added[-1][0] if ws_added else 0)
 
     comment_run, run_start = 0, 0
+    comment_block = None  # the LF-P10 finding while its comment block goes on
     pending_sig = False
     for n, text in add:
         stripped = text.strip()
@@ -343,13 +379,20 @@ def check_python(f: FileDiff, findings: list) -> None:
             body = stripped.lstrip("#").strip()
             comment_run, run_start = (comment_run + 1, run_start or n)
             if comment_run == 6:
-                report(run_start, "LF-P10", "warn", "large comment block (6+ lines) added",
-                       "keep comments to a line or two; explain why, not what")
+                comment_block = report(run_start, "LF-P10", "warn", "large comment block (6+ lines) added",
+                                       "keep comments to a line or two; explain why, not what", end=n)
+            elif comment_block:
+                comment_block.end_line = n
             if not COMMENT_SKIP_RE.match(stripped) and body and _is_code(body):
-                report(n, "LF-P03", "warn", f"commented-out code: `{stripped[:60]}`",
-                       "delete it, or use logger.debug() for debug output")
+                last = findings[-1] if findings else None
+                if last and last.file == f.path and last.rule_id == "LF-P03" and last.anchor == n - 1:
+                    last.end_line = n  # one comment for a run of commented-out lines
+                    last.message = "commented-out code"
+                else:
+                    report(n, "LF-P03", "warn", f"commented-out code: `{stripped[:60]}`",
+                           "delete it, or use logger.debug() for debug output")
         else:
-            comment_run, run_start = 0, 0
+            comment_run, run_start, comment_block = 0, 0, None
 
         if NOQA_RE.search(text):
             report(n, "LF-P04", "warn", "flake8 suppressed with noqa", "fix the lint warning instead")
@@ -366,9 +409,10 @@ def check_python(f: FileDiff, findings: list) -> None:
             report(n, "LF-P05", "info", "%-formatting or .format() in new code", "use an f-string")
         if BARE_EXCEPT_RE.match(code):
             report(n, "LF-P08", "warn", "bare `except:` catches everything, even Ctrl-C",
-                   "catch the specific exception and keep the try block small")
+                   "catch the specific exception and keep the try block small", end=_block_end(f.content, n))
         elif BROAD_EXCEPT_RE.match(code):
-            report(n, "LF-P08", "info", "catching a broad Exception", "catch the specific exception you expect")
+            report(n, "LF-P08", "info", "catching a broad Exception", "catch the specific exception you expect",
+                   end=_block_end(f.content, n))
         if GLOBAL_RE.match(code):
             report(n, "LF-P12", "warn", "`global` statement", "use a class member or a module-level constant")
         if DUP_HELPER_RE.match(code):
@@ -392,11 +436,13 @@ def check_python(f: FileDiff, findings: list) -> None:
         if dm or pending_sig:
             if MUTABLE_DEFAULT_RE.search(code):
                 report(n, "LF-P07", "block", "mutable default argument (shared between calls)",
-                       "default to None and create the list/dict inside the function")
+                       "default to None and create the list/dict inside the function",
+                       end=_signature_end(f.content, n) if dm else 0)
             pending_sig = not code.rstrip().endswith(":")
         if dm and not dm.group(2).startswith("__") and not _has_docstring(f.content, n):
             report(n, "LF-P09", "info", f"new function `{dm.group(2)}()` has no docstring",
-                   "add a short docstring below the def: what it does and what it returns")
+                   "add a short docstring below the def: what it does and what it returns",
+                   end=_signature_end(f.content, n))
 
     # LF-L07: script shebang and --help_summary
     runnable = any(t.startswith("if __name__") for t in f.content)
@@ -491,6 +537,8 @@ def build_prompt(files, message, static, rules_md, lenses) -> tuple:
         "not touch is out of scope.\n"
         "- `line` is the new-file line number printed at the left of the diff. Use 1 for the commit message "
         "and file COMMIT_MSG.\n"
+        "- `end_line`: when the issue is about a block (a loop, an if/try block, a function, several related "
+        "lines), the block's last line, so the comment covers all of it; otherwise the same as `line`.\n"
         "- Use the rule ID when a rule applies, otherwise `GENERAL`. Look at what the code does, not only "
         "at style: trace the changed logic and check that it does what the commit message says.\n"
         "- Severity: `block` only for clear bugs or broken rules marked block; `warn` for what a reviewer "
@@ -669,10 +717,15 @@ def llm_review(files, message, static, args) -> tuple:
             line = 1
         if path in known and path != "COMMIT_MSG" and not any((path, line + d) in added for d in range(-2, 3)):
             continue  # about code the change did not touch
+        try:
+            end = int(item.get("end_line") or line)
+        except (TypeError, ValueError):
+            end = line
         findings.append(Finding(path, line, str(item.get("rule_id") or "GENERAL"),
                                 sev if sev in SEVERITY_ORDER else "info", str(item.get("message", "")).strip(),
                                 str(item.get("suggestion", "")).strip(), source=args.llm,
-                                lens=str(item.get("lens", ""))))
+                                lens=str(item.get("lens", "")),
+                                end_line=end if line < end <= line + 60 else 0))
     return findings, str(data.get("summary", "")).strip(), [str(i) for i in data.get("improvements") or []], elapsed
 
 
@@ -687,27 +740,42 @@ def _color(enabled):
     return paint
 
 
-def _windows(f: FileDiff, wanted, around: int = 3):
-    """Yield runs of diff lines (tag, new line number, text) around the WANTED new-file lines."""
+def _ranges(by_line) -> list:
+    """(first, last) line of every comment in {anchor line: [Finding]}."""
+    return [(f.line, f.anchor) for items in by_line.values() for f in items]
+
+
+def _windows(f: FileDiff, by_line, around: int = 3):
+    """Yield runs of diff lines (tag, new line number, text) covering each comment's lines plus context."""
+    ranges = _ranges(by_line)
     for h in f.hunks:
-        spans = []
-        for i, (_, n, _) in enumerate(h.lines):
-            if n is None or n not in wanted:
-                continue
-            lo, hi = max(0, i - around), min(len(h.lines), i + around + 1)
-            if spans and lo <= spans[-1][1]:
-                spans[-1][1] = max(spans[-1][1], hi)
-            else:
-                spans.append([lo, hi])
+        index = {n: i for i, (_, n, _) in enumerate(h.lines) if n is not None}
+        spans = sorted([max(0, index[first] - around), min(len(h.lines), index[last] + around + 1)]
+                       for first, last in ranges if first in index and last in index)
+        merged = []
         for lo, hi in spans:
+            if merged and lo <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        for lo, hi in merged:
             yield h.lines[lo:hi]
 
 
+def _marked(by_line) -> set:
+    """New-file lines covered by a comment, drawn with a bar so a multi-line comment shows its range."""
+    return {n for first, last in _ranges(by_line) for n in range(first, last + 1)}
+
+
+def _where(f: Finding) -> str:
+    return f"lines {f.line}-{f.end_line}" if f.end_line else f"line {f.line}"
+
+
 def _inline_by_file(review: dict, files: list) -> list:
-    """[(FileDiff, {line: [Finding]})] for the review's inline comments, in diff order."""
+    """[(FileDiff, {anchor line: [Finding]})] for the review's inline comments, in diff order."""
     by_path = defaultdict(lambda: defaultdict(list))
     for f in review["_inline"]:
-        by_path[f.file][f.line].append(f)
+        by_path[f.file][f.anchor].append(f)
     return [(fd, by_path[fd.path]) for fd in files if fd.path in by_path]
 
 
@@ -734,16 +802,18 @@ def print_review(title: str, review: dict, files: list, out=sys.stdout) -> None:
         print(paint("bold", "\n  Comments on the changed lines"), file=out)
     for fd, by_line in inline:
         print(f"\n  {paint('bold', fd.path)}", file=out)
+        marked = _marked(by_line)
         for k, chunk in enumerate(_windows(fd, by_line)):
             if k:
                 print(paint("dim", "         ..."), file=out)
             for tag, n, text in chunk:
-                row = f"{'' if n is None else n:>7} {tag} | {text}"
+                bar = "┃" if n in marked else "|"
+                row = f"{'' if n is None else n:>7} {tag} {bar} {text}"
                 print(paint({"+": "add", "-": "del"}.get(tag, "dim"), row), file=out)
                 for f in by_line.get(n, []) if n is not None else []:
                     src = f" ({_source(f)})" if _source(f) else ""
                     print(f"{'':>9} " + paint(f.severity, f"^ [{f.severity.upper()}] {f.rule_id}")
-                          + paint("dim", src), file=out)
+                          + paint("dim", f" {_where(f)}{src}"), file=out)
                     for line in textwrap.wrap(f.message, 96):
                         print(f"{'':>11} {line}", file=out)
                     for line in textwrap.wrap(f"fix: {f.suggestion}", 96) if f.suggestion else []:
@@ -762,10 +832,11 @@ def markdown_review(title: str, review: dict, files: list) -> str:
         parts.append("## Comments on the changed lines")
     for fd, by_line in inline:
         parts.append(f"### `{fd.path}`")
+        marked = _marked(by_line)
         for chunk in _windows(fd, by_line):
             block = []
             for tag, n, text in chunk:
-                block.append(f"{tag}{'' if n is None else n:>6} | {text}")
+                block.append(f"{tag}{'' if n is None else n:>6} {'▌' if n in marked else '|'} {text}")
                 notes = by_line.get(n, []) if n is not None else []
                 if not notes:
                     continue
@@ -773,7 +844,7 @@ def markdown_review(title: str, review: dict, files: list) -> str:
                 block = []
                 for f in notes:
                     head = f"**{f.severity}** · `{f.rule_id}`" + (f" · {_source(f)}" if _source(f) else "")
-                    body = f"{head} · line {f.line}\n\n{f.message}"
+                    body = f"{head} · {_where(f)}\n\n{f.message}"
                     if f.suggestion:
                         body += f"\n\n**Suggestion:** {f.suggestion}"
                     parts.append(_quote(body))
@@ -986,7 +1057,8 @@ def report_path(value: str | None, name: str):
 def show_review(title: str, result: dict, head: str, args, report_name: str) -> dict:
     """Print the review, write it as Markdown with diff snippets, and return it as a GitHub review."""
     files = result["files"]
-    valid_lines = {(f.path, num) for f in files for h in f.hunks for _, num, _ in h.lines if num is not None}
+    valid_lines = {(f.path, num): (f.path, k) for f in files for k, h in enumerate(f.hunks)
+                   for _, num, _ in h.lines if num is not None}  # (path, line) -> the hunk it is in
     review = build_github_review(result["findings"], result["summary"], result["improvements"],
                                  valid_lines, head, args)
     if args.json:
@@ -1088,6 +1160,10 @@ def build_github_review(findings, summary, improvements, valid_lines, head_sha, 
     shown = [f for f in findings if SEVERITY_ORDER[f.severity] <= floor]
     hidden = len(findings) - len(shown)
     inline = [f for f in shown if (f.file, f.line) in valid_lines][:args.max_comments]
+    for f in inline:  # GitHub needs a multi-line comment inside one hunk: cut the range at the hunk's end
+        hunk = valid_lines[(f.file, f.line)]
+        last = next((n for n in range(f.anchor, f.line, -1) if valid_lines.get((f.file, n)) == hunk), f.line)
+        f.end_line = last if last > f.line else 0
     other = [f for f in shown if f not in inline]
 
     parts = [f"### 🤖 {label}", note]
@@ -1106,7 +1182,8 @@ def build_github_review(findings, summary, improvements, valid_lines, head_sha, 
         parts.append("**Suggested improvements**\n" + "\n".join(f"- {i}" for i in improvements[:5]))
     if hidden:
         parts.append(f"<sub>{hidden} lower-severity finding(s) not shown (--min-severity info shows them).</sub>")
-    comments = [{"path": f.file, "line": f.line, "side": "RIGHT",
+    comments = [{"path": f.file, "line": f.anchor, "side": "RIGHT",
+                 **({"start_line": f.line, "start_side": "RIGHT"} if f.end_line else {}),
                  "body": _no_mentions(f"**{label}** · `{f.rule_id}` · {f.severity}\n\n{f.message}"
                                       + (f"\n\n**Suggestion:** {f.suggestion}" if f.suggestion else ""))}
                 for f in inline]
@@ -1194,7 +1271,8 @@ def post_review(repo: str, n: int, token: str, review: dict) -> dict:
     except RuntimeError as exc:
         if "HTTP 422" not in str(exc) or not review["comments"]:
             raise
-    extra = "\n".join(f"- `{c['path']}:{c['line']}` " + c["body"].replace("\n\n", " ") for c in review["comments"])
+    extra = "\n".join(f"- `{c['path']}:{c.get('start_line', c['line'])}` " + c["body"].replace("\n\n", " ")
+                      for c in review["comments"])
     review = {**review, "comments": [], "body": review["body"] + "\n\n**Line comments**\n" + extra}
     return github("POST", f"/repos/{repo}/pulls/{n}/reviews", token, review)
 
