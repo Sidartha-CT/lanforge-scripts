@@ -108,6 +108,7 @@ class InteropPortReset(Realm):
         rotation=None,
         get_live_view=False,
         total_floors=0,
+        max_reconnect_sec=60,
     ):
         """Build the test object from CLI settings and prepare the report helpers.
 
@@ -152,6 +153,8 @@ class InteropPortReset(Realm):
         self.get_live_view = get_live_view
         self.total_floors = total_floors
         self.robo_test_stopped = False
+        self.max_reconnect_sec = max_reconnect_sec
+        self.reconnect_times = {}  # device eid -> reconnect seconds per iteration
         self.robot_ip = robot_ip
         self.robot_port = robot_port
         self.coordinate = coordinate
@@ -1197,6 +1200,7 @@ class InteropPortReset(Realm):
 
             for device_eid in self.adb_device_list:
                 self.interop.stop(device=device_eid)
+            reset_started = time.time()
             for device_eid in self.all_laptops:  # laptop admin down
                 logging.info(f"**** Disable wifi for laptop {device_eid}")
                 self.admin_down(port_eid=device_eid)
@@ -1219,6 +1223,7 @@ class InteropPortReset(Realm):
                     logging.info("PASSED : ALL STATIONS GOT IP")
                 else:
                     logging.info("FAILED : MAY BE NOT ALL STATIONS ACQUIRED IP'S")
+                self.record_reconnect_times(iteration, reset_started)
             time.sleep(30)
             for device_eid in self.all_selected_devices:
                 iteration_metrics = self.collect_device_metrics(
@@ -2469,6 +2474,24 @@ class InteropPortReset(Realm):
             self.lf_report.write_pdf_with_timestamp(
                 _page_size="A4", _orientation="Portrait"
             )
+
+    def record_reconnect_times(self, iteration, reset_started):
+        """Store how long each laptop took to get its IP back in this iteration.
+
+        (2, 1718000000.0) -> self.reconnect_times["1.29.en0"] == [4.2, 3.9, 5.1]"""
+        for device_eid in self.all_laptops:
+            try:
+                port_data = self.json_get(f"/port/{device_eid.replace('.', '/')}?fields=ip")
+                ip = port_data["interface"]["ip"]
+            except Exception as e:
+                logging.warning("could not read %s: %s" % (device_eid, e))
+                continue
+            elapsed = round(time.time() - reset_started, 1)
+            if (ip == "0.0.0.0"):
+                elapsed = None
+            self.reconnect_times.setdefault(device_eid, []).append(elapsed)
+            if (elapsed is None or elapsed > self.max_reconnect_sec):
+                print(f"iteration {iteration}: {device_eid} slow to reconnect ({elapsed} s)")
 
     def write_overall_csv(self, per_iteration_results):
         """Add up every device counts over all iterations into one CSV.
