@@ -42,6 +42,7 @@ lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
 logger = logging.getLogger(__name__)
 
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
+interop_connectivity = importlib.import_module("py-json.interop_connectivity")
 
 
 # ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- #
@@ -70,6 +71,8 @@ class InteropCommands(Realm):
                  list_ntwk=False,
                  forget_netwrk=False,
                  ntwk_id=None,
+                 reboot=False,
+                 reboot_timeout=120,
                  _proxy_str=None,
                  _debug_on=False,
                  _exit_on_error=False,
@@ -99,6 +102,8 @@ class InteropCommands(Realm):
         self.list_ntwk = list_ntwk
         self.forget_netwrk = forget_netwrk
         self.ntwk_id = ntwk_id
+        self.reboot = reboot
+        self.reboot_timeout = reboot_timeout
         self.session = LFSession(lfclient_url=_host,
                                  debug=_debug_on,
                                  connection_timeout_sec=2.0,
@@ -119,6 +124,10 @@ class InteropCommands(Realm):
         pprint(eid)
 
         cmd = None
+        if self.reboot:
+            android = interop_connectivity.Android(lanforge_ip=self.lfclient_host, port=self.lfclient_port)
+            android.reboot_and_wait([eid[:3]], timeout=self.reboot_timeout)
+            return
         if self.launch_gui:
             self.command.post_adb_gui(shelf=eid[0],
                                       resource=eid[1],
@@ -425,6 +434,11 @@ def main():
     parser.add_argument('--ntwk_id', type=str, default='',
                         help='provide network id which you want to forget')
 
+    parser.add_argument('--reboot', action="store_true",
+                        help='reboot the device and wait for it to come back')
+    parser.add_argument('--reboot_timeout', type=int, default=120,
+                        help='how long to wait for the device after a reboot')
+
     parser.add_argument('--help_summary', default=None, action="store_true",
                         help='Show summary of what this script does')
 
@@ -476,7 +490,9 @@ Call commands/modifications to Interop Devices
                               adb_username=args.adb_username,
                               list_ntwk=args.list_ntwk,
                               forget_netwrk=args.forget_netwrk,
-                              ntwk_id=args.ntwk_id)
+                              ntwk_id=args.ntwk_id,
+                              reboot=args.reboot,
+                              reboot_timeout=args.reboot_timeout)
     interop.run()
 
 
