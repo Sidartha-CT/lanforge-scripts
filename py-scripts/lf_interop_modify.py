@@ -357,6 +357,8 @@ def main():
     lf_interop_modify.py --host 192.168.1.31 --device 1.1.RZ8RA1053HJ --list_ntw
     * Example to forget a network
     lf_interop_modify.py --host 192.168.1.31 --device 1.1.RZ8RA1053HJ --ntwk_id 2  --forget_netwrk
+    * Example to reboot a device and wait up to 3 minutes for it
+    lf_interop_modify.py --host 192.168.1.31 --device 1.1.RZ8RA1053HJ --reboot --reboot_timeout 180
     """
 
     parser = argparse.ArgumentParser(
