@@ -55,6 +55,11 @@
     python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1   --group_name grp3 --file_name g219 --profile_name Open5
      --device_csv_name device.csv --server_ip 192.168.204.60
 
+    EXAMPLE-11:
+    Command Line Interface to mark a client FAIL when its average RTT is above 50 ms (or it gets no replies)
+    python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1 --max_avg_rtt 50
+    --use_default_config
+
     SCRIPT_CLASSIFICATION : Test
 
     SCRIPT_CATEGORIES: Performance, Functional, Report Generation
@@ -170,6 +175,7 @@ class Ping(Realm):
                  server_ip=None,
                  expected_passfail_val=None,
                  csv_name=None,
+                 max_avg_rtt=None,
                  wait_time=60,
                  total_floors: int = None,
                  get_live_view: bool = None,
@@ -242,7 +248,9 @@ class Ping(Realm):
         self.real = real
         self.expected_passfail_val = expected_passfail_val
         self.csv_name = csv_name
+        self.max_avg_rtt = max_avg_rtt
         self.pass_fail_list = []
+        self.rtt_pass_fail_list = []
         self.test_input_list = []
         self.percent_pac_loss = []
         self.wait_time = wait_time
@@ -627,6 +635,62 @@ class Ping(Realm):
         if min_val < 0 or avg_val < 0 or max_val < 0 or (min_val == 0 and avg_val == 0 and max_val == 0):
             return 'NA', 'NA', 'NA'
         return min_rtt, avg_rtt, max_rtt
+
+    @staticmethod
+    def get_rtt_pass_fail_list(device_avg, max_avg_rtt):
+        """Return PASS or FAIL for each client's average RTT (ms) against max_avg_rtt (ms).
+
+        A client that got no replies has an average RTT of 'NA' and fails: its latency is unknown.
+        """
+        return ['PASS' if isinstance(avg_rtt, (int, float)) and avg_rtt <= max_avg_rtt else 'FAIL' for avg_rtt in device_avg]
+
+    @staticmethod
+    def status_cells(statuses):
+        """Return PASS/FAIL statuses as colored HTML for the report table."""
+        colors = {'PASS': '#1a7a2e', 'FAIL': '#e53935'}
+        return [f"<span style='color:{colors.get(status, '#e53935')}; font-weight:700;'>{status}</span>" for status in statuses]
+
+    VERDICT_COLUMNS = ['Port', 'Wireless Client', 'Packet Loss %', 'Packet Loss Status', 'Average RTT (ms)', 'RTT Status', 'Verdict']
+
+    def write_verdict_csv(self, report_path, ports, client_names, packet_loss):
+        """Write each client's pass/fail verdict to ping_verdict.csv in report_path and log a summary.
+
+        A client fails when it fails any criterion that was set: packet loss (--expected_passfail_value
+        or --device_csv_name) or average RTT (--max_avg_rtt). Nothing is written when no criterion was set.
+        Returns the file path, or None.
+        """
+        if not self.pass_fail_list and not self.rtt_pass_fail_list:
+            return None
+        clients = len(ports)
+        loss_statuses = self.pass_fail_list or [''] * clients
+        rtt_statuses = self.rtt_pass_fail_list or [''] * clients
+        rows = []
+        for port, name, loss, avg_rtt, loss_status, rtt_status in zip(
+                ports, client_names, packet_loss, self.device_avg, loss_statuses, rtt_statuses):
+            rows.append({
+                'Port': port,
+                'Wireless Client': name,
+                'Packet Loss %': f'{loss:.2f}',
+                'Packet Loss Status': loss_status,
+                'Average RTT (ms)': avg_rtt,
+                'RTT Status': rtt_status,
+                'Verdict': 'FAIL' if 'FAIL' in (loss_status, rtt_status) else 'PASS',
+            })
+        if not rows:
+            logger.warning("No client results to write to ping_verdict.csv")
+            return None
+        path = os.path.join(report_path, 'ping_verdict.csv')
+        with open(path, 'w', newline='') as verdict_file:
+            writer = csv.DictWriter(verdict_file, fieldnames=self.VERDICT_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        failed = [row['Port'] for row in rows if row['Verdict'] == 'FAIL']
+        if failed:
+            logger.warning(f"{len(failed)} of {len(rows)} client(s) failed the pass/fail criteria: {', '.join(failed)}")
+        else:
+            logger.info(f"All {len(rows)} client(s) passed the pass/fail criteria")
+        logger.info(f"Per-client verdicts written to {path}")
+        return path
 
     def generate_remarks(self, station_ping_data):
         remarks = []
@@ -1283,13 +1347,17 @@ class Ping(Realm):
             'Ping Score': ['{:.2f}'.format(ping_score) for ping_score in scores['ping']],
             'Rating': scores['rating'],
         })
+        # The RTT criterion applies to real and virtual clients alike
+        if self.max_avg_rtt is not None:
+            self.rtt_pass_fail_list = self.get_rtt_pass_fail_list(self.device_avg, self.max_avg_rtt)
+            dataframe['Max Avg RTT (ms)'] = self.max_avg_rtt
+            dataframe['RTT Status'] = self.status_cells(self.rtt_pass_fail_list)
         if self.real:
             # Calculating the pass/fail criteria when either expected_passfail_val or csv_name is provided
             if self.expected_passfail_val or self.csv_name:
                 self.get_pass_fail_list(os_type)
                 dataframe['Expected Packet Loss %'] = self.test_input_list
-                dataframe['Status'] = ["<span style='color:{}; font-weight:700;'>{}</span>".format('#1a7a2e' if status == 'PASS' else '#e53935', status)
-                                       for status in self.pass_fail_list]
+                dataframe['Status'] = self.status_cells(self.pass_fail_list)
             # When groups are provided a seperate table will be generated for each group
             if self.group_name and group_device_map:
                 grouped_indices = set()
@@ -1316,6 +1384,8 @@ class Ping(Realm):
         else:
             report.set_table_dataframe(dataframe)
             report.rating_build_table('Rating', rating_colors)
+
+        self.write_verdict_csv(report_path_date_time, ports, client_names, scores['loss'])
 
         # only show the NA caveat when at least one device actually has NA latency
         if ('NA' in self.device_min):
@@ -1774,6 +1844,9 @@ def validate_args(args):
     if args.device_csv_name and args.expected_passfail_value:
         logger.error("Enter either --device_csv_name or --expected_passfail_value")
         exit(1)
+    if args.max_avg_rtt is not None and args.max_avg_rtt <= 0:
+        logger.error(f"--max_avg_rtt must be more than 0 ms, not {args.max_avg_rtt}")
+        exit(1)
 
 
 def main():
@@ -1847,6 +1920,11 @@ effectively over the network and pinpoint potential issues affecting connectivit
         Command Line Interface for Configuring Devices in Groups with Specific Profiles with device_csv_name
         python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1   --group_name grp3 --file_name g219 --profile_name Open5
         --device_csv_name device.csv --server_ip 192.168.204.60
+
+        EXAMPLE-11:
+        Command Line Interface to mark a client FAIL when its average RTT is above 50 ms (or it gets no replies)
+        python3 lf_interop_ping.py --mgr 192.168.244.97 --real --target 192.168.1.3 --ping_interval 1 --ping_duration 1 --max_avg_rtt 50
+        --use_default_config
 
         SCRIPT_CLASSIFICATION : Test
 
@@ -1980,9 +2058,17 @@ effectively over the network and pinpoint potential issues affecting connectivit
     parser.add_argument("--client_cert", type=str, default='[BLANK]', help='Specify the client certificate file name')
     parser.add_argument("--pk_passwd", type=str, default='[BLANK]', help='Specify the password for the private key')
     parser.add_argument("--pac_file", type=str, default='[BLANK]', help='Specify the pac file name')
-    parser.add_argument('--expected_passfail_value', help='Enter the expected packet loss', default=None)
-    parser.add_argument('--device_csv_name', type=str, help='Enter the csv name to store expected values', default=None)
-    parser.add_argument('--wait_time', type=int, help="Enter the maximum wait time for configurations to apply", default=60)
+    parser.add_argument('--expected_passfail_value', default=None,
+                        help='largest packet loss allowed per real client, in percent (for example 3). '
+                             'Cannot be used with --device_csv_name')
+    parser.add_argument('--device_csv_name', type=str, default=None,
+                        help='CSV file with a per-device packet loss limit, in percent: columns DeviceList and '
+                             'PingPacketLoss %%. Devices not in the file get 10%%')
+    parser.add_argument('--max_avg_rtt', type=float, default=None,
+                        help='largest average RTT allowed per client, in ms (for example 50). Clients above it, '
+                             'or with no replies, are marked FAIL in the RTT Status column of the report')
+    parser.add_argument('--wait_time', type=int, default=60,
+                        help="longest wait for the Wi-Fi configuration to apply to the devices, in seconds (default: 60)")
     parser.add_argument('--wifi_analysis', '--wifi-analysis',
                         dest='wifi_analysis',
                         action='store_true',
@@ -2062,7 +2148,7 @@ effectively over the network and pinpoint potential issues affecting connectivit
     # ping object creation
     ping = Ping(host=mgr_ip, port=mgr_port, ssid=ssid, security=security, password=password, radio=radio,
                 lanforge_password=mgr_password, target=target, interval=interval, sta_list=[], virtual=args.virtual, real=args.real, duration=duration, debug=debug, csv_name=args.device_csv_name,
-                expected_passfail_val=args.expected_passfail_value, wait_time=args.wait_time, group_name=group_name)
+                expected_passfail_val=args.expected_passfail_value, max_avg_rtt=args.max_avg_rtt, wait_time=args.wait_time, group_name=group_name)
 
     # changing the target from port to IP
     ping.change_target_to_ip()
