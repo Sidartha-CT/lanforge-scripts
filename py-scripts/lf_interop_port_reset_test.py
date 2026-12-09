@@ -109,6 +109,8 @@ class InteropPortReset(Realm):
         get_live_view=False,
         total_floors=0,
         max_reconnect_sec=60,
+        summary_dir=None,
+        summary_server=None,
     ):
         """Build the test object from CLI settings and prepare the report helpers.
 
@@ -155,6 +157,8 @@ class InteropPortReset(Realm):
         self.robo_test_stopped = False
         self.max_reconnect_sec = max_reconnect_sec
         self.reconnect_times = {}  # device eid -> reconnect seconds per iteration
+        self.summary_dir = summary_dir
+        self.summary_server = summary_server
         self.robot_ip = robot_ip
         self.robot_port = robot_port
         self.coordinate = coordinate
@@ -2784,6 +2788,22 @@ INCLUDE_IN_README: False
         help="Total floors from testhouse automation WebGui ",
         default="0",
     )
+    parser.add_argument(
+        "--max_reconnect_sec",
+        type=float,
+        default=60,
+        help="Maximum seconds a laptop may take to reconect after a reset before it is reported as slow",
+    )
+    parser.add_argument(
+        "--summary_dir",
+        default="/home/lanforge/reset_summaries",
+        help="Folder that collects the reconnect summary CSV of every run",
+    )
+    parser.add_argument(
+        "--summary_server",
+        default="192.168.200.10",
+        help="LANforge system that keeps the shared summary folder",
+    )
     args = parser.parse_args()
 
     if args.help_summary:
@@ -2821,6 +2841,9 @@ INCLUDE_IN_README: False
         rotation=args.rotation,
         get_live_view=args.get_live_view,
         total_floors=args.total_floors,
+        max_reconnect_sec=args.max_reconnect_sec,
+        summary_dir=args.summary_dir,
+        summary_server=args.summary_server,
     )
 
     port_reset_test.upstream_port = port_reset_test.change_port_to_ip(
