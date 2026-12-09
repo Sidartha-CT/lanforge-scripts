@@ -82,7 +82,7 @@ class PDUAutomate:
                 print("[STOP] Program stopped\n")
                 exit(0)
             done += 1
-            print("cylce %s done" % done)
+            print("cycle %s done" % done)
         print("Finished all cycles")
 
     def switch_on(self, port):
