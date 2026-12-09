@@ -15,7 +15,8 @@ EXAMPLE:
     ./review_bot/lf_review_bot.py --post-pr 14 --llm vllm          # prints it
     ./review_bot/lf_review_bot.py --post-pr 14 --llm vllm --yes    # posts it (needs GITHUB_TOKEN)
 
-    # model: --llm vllm (the team's server, no key) | xkiro (needs XKIRO_API_KEY) | claude-code
+    # model: --llm nvidia (needs NVIDIA_API_KEY) | xkiro (needs XKIRO_API_KEY)
+    #        | vllm (the team's server, no key) | claude-code
     #        | off (static checks only)
     #        --url http://HOST:8000/v1 --model NAME for another server or model
     # show everything, not only warn/block: --min-severity info
@@ -658,8 +659,18 @@ def call_anthropic(system, user, args) -> dict:
     return json.loads(text)
 
 
+# OpenAI-compatible services: --llm name -> (default URL, $URL override, API key variable, default model)
+OPENAI_SERVICES = {
+    "vllm": (VLLM_URL, "LF_REVIEW_URL", "VLLM_API_KEY", None),  # None: the model the server runs
+    "xkiro": ("https://api.xkiro.com/v1", "XKIRO_BASE_URL", "XKIRO_API_KEY", "qwen/qwen3-coder-plus:free"),
+    "nvidia": ("https://integrate.api.nvidia.com/v1", "NVIDIA_BASE_URL", "NVIDIA_API_KEY",
+               "nvidia/nemotron-3.5-lightning-30b-a3b"),
+    "openai-compat": ("https://api.xkiro.com/v1", "XKIRO_BASE_URL", "XKIRO_API_KEY", "qwen/qwen3-coder-plus:free"),
+}
+
+
 def call_openai_compat(system, user, args, attempt=1) -> dict:
-    """Any OpenAI-compatible chat service: Xkiro (free Qwen model) or a vLLM server (--llm vllm)."""
+    """Any OpenAI-compatible chat service: NVIDIA, Xkiro, or a vLLM server (see OPENAI_SERVICES)."""
     key = os.environ.get(args.api_key_env) or ("none" if args.llm == "vllm" else "")
     if not key:
         raise RuntimeError(f"set {args.api_key_env} to your API key")
@@ -668,14 +679,20 @@ def call_openai_compat(system, user, args, attempt=1) -> dict:
         with urllib.request.urlopen(req, timeout=15) as resp:
             args.model = json.load(resp)["data"][0]["id"]
     body = {
-        "model": args.model or "qwen/qwen3-coder-plus:free",
+        "model": args.model or OPENAI_SERVICES[args.llm][3],
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "response_format": {"type": "json_object"},
         "temperature": 0.1 if attempt == 1 else 0.3,  # a different request on retry skips a cached bad answer
     }
+    if body["model"].startswith("nvidia/nemotron"):  # Nemotron thinks first; cap it so the answer still fits
+        body.update({"max_tokens": 16384, "reasoning_budget": 8192,
+                     "chat_template_kwargs": {"enable_thinking": True}})
     out = _http_json(args.base_url.rstrip("/") + "/chat/completions", body,
                      {"Authorization": f"Bearer {key}"}, args.timeout)
-    return _parse_json(out["choices"][0]["message"]["content"])
+    answer = out["choices"][0]["message"].get("content")
+    if not answer:
+        raise RuntimeError(f"the model returned no answer (finish_reason: {out['choices'][0].get('finish_reason')})")
+    return _parse_json(answer)
 
 
 def call_ollama(system, user, args) -> dict:
@@ -699,6 +716,7 @@ BACKENDS = {
     "anthropic": call_anthropic,
     "vllm": call_openai_compat,
     "xkiro": call_openai_compat,
+    "nvidia": call_openai_compat,
     "openai-compat": call_openai_compat,
     "ollama": call_ollama,
 }
@@ -706,7 +724,7 @@ BACKENDS = {
 
 def backend_problem(args) -> str:
     """Why the chosen model backend cannot run, or "" if it looks ready. Checked once per run."""
-    if args.llm in ("xkiro", "openai-compat") and not os.environ.get(args.api_key_env):
+    if args.llm in ("xkiro", "nvidia", "openai-compat") and not os.environ.get(args.api_key_env):
         return f"{args.api_key_env} is not set in this shell (export {args.api_key_env}=...)"
     if args.llm == "claude-code" and not shutil.which("claude"):
         return "`claude` (Claude Code) is not on PATH"
@@ -905,11 +923,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="with --post-pr: really post the review")
     m = p.add_argument_group("model")
     m.add_argument("--llm", choices=["off", *BACKENDS], default=os.environ.get("LF_REVIEW_LLM", "off"),
-                   help="who does the model review: claude-code, vllm, xkiro, anthropic, ollama, or off "
+                   help="who does the model review: nvidia, xkiro, vllm, claude-code, anthropic, ollama, or off "
                         "(static checks only, the default; or $LF_REVIEW_LLM)")
     m.add_argument("--model", help="model name (default: the backend's default; vllm: the model the server runs)")
     m.add_argument("--url", dest="base_url",
-                   help=f"server for vllm/xkiro (default: $LF_REVIEW_URL, else {VLLM_URL} for vllm)")
+                   help="server for nvidia/xkiro/vllm (default: $LF_REVIEW_URL, else the service's own URL)")
     p.add_argument("--min-severity", choices=["block", "warn", "info"],
                    help="lowest severity to show: block, warn (default) or info (everything)")
     p.add_argument("--status-every", type=int, default=30, metavar="SECONDS",
@@ -1521,10 +1539,10 @@ def load_creds(path: Path = CREDS_FILE) -> None:
 def main(argv=None) -> int:
     load_creds()
     args = build_parser().parse_args(argv)
+    url, url_env, key_env, _ = OPENAI_SERVICES.get(args.llm, OPENAI_SERVICES["xkiro"])
     if not args.base_url:
-        args.base_url = os.environ.get("LF_REVIEW_URL") or (
-            VLLM_URL if args.llm == "vllm" else os.environ.get("XKIRO_BASE_URL", "https://api.xkiro.com/v1"))
-    args.api_key_env = args.api_key_env or ("VLLM_API_KEY" if args.llm == "vllm" else "XKIRO_API_KEY")
+        args.base_url = os.environ.get("LF_REVIEW_URL") or os.environ.get(url_env) or url
+    args.api_key_env = args.api_key_env or key_env
     args.min_severity = args.min_severity or "warn"
     if args.llm != "off":
         problem = backend_problem(args)

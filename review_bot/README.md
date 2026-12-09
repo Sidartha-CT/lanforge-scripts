@@ -44,7 +44,7 @@ The workflow is in `.github/workflows/lf_review_bot.yml` (template: `review_bot/
 On every push to a PR it runs:
 
 ```bash
-python3 review_bot/lf_review_bot.py --post-pr <PR number> --llm xkiro --yes --report review_bot/reports/pr-<N>.md
+python3 review_bot/lf_review_bot.py --post-pr <PR number> --llm nvidia --yes --report review_bot/reports/pr-<N>.md
 ```
 
 - It is the same review as `--pr-to`, with the same checks, layout and report, so what you fixed
@@ -55,27 +55,30 @@ python3 review_bot/lf_review_bot.py --post-pr <PR number> --llm xkiro --yes --re
   coming: ⏳ *review started* → ⏳ *still reviewing* (refreshed every 30 s while the model works) →
   ✅ *review complete* with the totals and a link to the review. It says ❌ when the run fails and ⏹️ when a
   newer push cancels it. `--status-every SECONDS` changes the interval; `--status-every 0` turns it off.
-- It runs on GitHub's own runners (`ubuntu-latest`): Xkiro is a public API. Only `--llm vllm` needs a
+- The model is NVIDIA's `nvidia/nemotron-3.5-lightning-30b-a3b`. To switch service without a code change, set the
+  repo variable `LF_REVIEW_LLM` (Settings → Secrets and variables → Actions → Variables), e.g. to `xkiro`.
+- It runs on GitHub's own runners (`ubuntu-latest`): NVIDIA and Xkiro are public APIs. Only `--llm vllm` needs a
   self-hosted runner in the lab network, because GitHub cannot reach `10.28.3.173`.
 
 ### Keys: GitHub secrets, never the repo
 
 | Name | Where it comes from |
 |---|---|
-| `XKIRO_API_KEY` | you add it once: repo **Settings → Secrets and variables → Actions → New repository secret** |
+| `NVIDIA_API_KEY` | you add it once: repo **Settings → Secrets and variables → Actions → New repository secret** |
+| `XKIRO_API_KEY` | only if `LF_REVIEW_LLM` is `xkiro`; added the same way |
 | `GITHUB_TOKEN` | GitHub creates it for each run; the workflow's `permissions:` limit it to reading code and writing PR reviews |
 
 - GitHub masks secret values in logs, and the bot never prints keys.
 - **PRs from forks** get no secrets and a read-only `GITHUB_TOKEN`: the bot runs the static checks only
   and cannot post. Do not switch to `pull_request_target` to get around this; that event runs the fork's
   code with your secrets.
-- Rotate a key that was pasted into a chat, an issue or a commit: make a new one on Xkiro, update the
+- Rotate a key that was pasted into a chat, an issue or a commit: make a new one (build.nvidia.com or Xkiro), update the
   secret, then delete the old key.
 
 To try it by hand first (prints the review, posts nothing):
 
 ```bash
-python3 review_bot/lf_review_bot.py --post-pr 14 --llm xkiro
+python3 review_bot/lf_review_bot.py --post-pr 14 --llm nvidia
 ```
 
 Add `--yes` with a `GITHUB_TOKEN` that can write to the repo to post the review. Use `--repo OWNER/REPO`
@@ -87,11 +90,12 @@ for another repo. The default is `$GITHUB_REPOSITORY`, or else the `origin` remo
 |---|---|
 | `--pr-to BRANCH` | before the PR: new commits on this branch vs BRANCH |
 | `--post-pr N` | after the PR: GitHub PR N (prints; `--yes` posts) |
+| `--llm nvidia` | model review on NVIDIA's API (`nvidia/nemotron-3.5-lightning-30b-a3b`); needs `NVIDIA_API_KEY` |
 | `--llm vllm` | model review on the team's vLLM server; no key, model picked automatically |
 | `--llm xkiro` | model review on Xkiro (free Qwen models); needs `XKIRO_API_KEY` |
 | `--llm claude-code` | model review by Claude Code logged in on this machine |
 | `--llm off` | static checks only (default) |
-| `--url URL` / `--model NAME` | another vLLM server or model |
+| `--url URL` / `--model NAME` | another server or model, e.g. `--llm nvidia --model nvidia/nemotron-3-ultra-550b-a55b` |
 | `--min-severity info` | show everything; default `warn` shows `warn` and `block` |
 | `--report FILE` | where to write the Markdown review (default `review_bot/reports/<branch>.md` or `pr-<N>.md`; `none` to skip) |
 
@@ -106,7 +110,8 @@ Put keys, URLs and your default model in `review_bot/.env`, next to the bot. Thi
 LF_REVIEW_LLM=vllm             # default --llm
 LF_REVIEW_URL=                 # another vLLM / OpenAI-style server
 VLLM_API_KEY=                  # only if your vLLM server needs one
-XKIRO_API_KEY=
+NVIDIA_API_KEY=                # --llm nvidia
+XKIRO_API_KEY=                 # --llm xkiro
 ANTHROPIC_API_KEY=             # --llm anthropic (or `ant auth login`)
 OLLAMA_HOST=                   # --llm ollama, default http://localhost:11434
 GITHUB_TOKEN=                  # --post-pr --yes from your machine
