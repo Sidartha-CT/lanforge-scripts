@@ -163,6 +163,36 @@ Branch checks, in both modes:
 The model also checks the rules that need judgement: C06, P06, P11, P13–P15 and
 L06–L09. The rule book has the reasoning and the source comments for every rule.
 
+### Merge readiness score
+
+Every review starts with a score from 0 to 100 for how ready the change is to merge. It shows in the
+terminal, the Markdown report, the PR review and the PR status comment, and as `merge_readiness` in
+`--json` output.
+
+The score comes from the static checks only: the diff, the commit messages and the branch. The model's
+findings change from run to run, so they are listed beside the score and never move it. The same change
+always gets the same score, before the PR and after it.
+
+| Severity | First finding of a rule | Each repeat of that rule | Most a rule can cost |
+|---|---|---|---|
+| block | −30 | −5 | −40 |
+| warn | −6 | −2 | −12 |
+| info | −1 | −1 | −3 |
+
+Points come off per rule, not per line. That way, a large PR with five `print()` calls doesn't score lower
+than a small PR with one real problem. Any `block` finding caps the score at 49.
+
+| Score | Label |
+|---|---|
+| 90–100 | Ready to merge |
+| 70–89 | Small fixes needed |
+| 50–69 | Needs work |
+| 0–49 | Major rework, or "Blocked until the block findings are fixed" when there is a `block` |
+
+The review lists the rules that cost the most points, so the author knows what to fix first. `--skip`
+removes a rule from the score as well as from the review. The weights are `READINESS_COST` in
+`lf_review_bot.py`.
+
 ## 6. Troubleshooting
 
 - **`model review off: ...`** The model could not be used, so only the static checks ran. Check that

@@ -1045,7 +1045,8 @@ def run_review(head: str, status: dict, target: str, about: str, args, notify=No
         notify.step("model", "➖ Model review: off (static checks only)")
     keys = {(f.file, f.line, f.rule_id) for f in static}
     found = [f for f in found if (f.file, f.line, f.rule_id) not in keys and f.rule_id not in skipped]
-    return {"files": files, "findings": static + found, "summary": summary, "improvements": improvements}
+    return {"files": files, "findings": static + found, "summary": summary, "improvements": improvements,
+            "readiness": merge_readiness(static), "model": found}
 
 
 def report_path(value: str | None, name: str):
@@ -1060,10 +1061,11 @@ def show_review(title: str, result: dict, head: str, args, report_name: str) -> 
     valid_lines = {(f.path, num): (f.path, k) for f in files for k, h in enumerate(f.hunks)
                    for _, num, _ in h.lines if num is not None}  # (path, line) -> the hunk it is in
     review = build_github_review(result["findings"], result["summary"], result["improvements"],
-                                 valid_lines, head, args)
+                                 valid_lines, head, args, readiness_text(result["readiness"], result["model"]))
     if args.json:
         print(json.dumps({"title": title, "head": head, "findings": [asdict(f) for f in result["findings"]],
-                          "summary": result["summary"], "improvements": result["improvements"]}, indent=2))
+                          "summary": result["summary"], "improvements": result["improvements"],
+                          "merge_readiness": {k: result["readiness"][k] for k in ("score", "band")}}, indent=2))
     else:
         print_review(title, review, files)
     path = report_path(args.report, report_name)
@@ -1102,13 +1104,67 @@ def review_branch(args) -> int:
     out = sys.stderr if args.json else sys.stdout  # keep --json output pure JSON
     counts = Counter(f.severity for f in result["findings"])
     totals = ", ".join(f"{counts[s]} {s}" for s in SEVERITY_ORDER if counts[s]) or "no findings"
-    print(paint("bold", f"\nlf_review_bot: {totals}"), file=out)
+    ready = result["readiness"]
+    print(paint("bold", f"\nlf_review_bot: {totals} · merge readiness {ready['score']}/100 ({ready['band']})"),
+          file=out)
     failing = failing_findings(result["findings"], args)
     if failing:
         print(f"lf_review_bot: {len(failing)} finding(s) at '{args.fail_on}' or worse; fix before opening the PR.",
               file=out)
         return 1
     return 0
+
+
+# ----------------------------------------------------------------- merge readiness
+
+# Points off per rule: the first finding of a rule costs FIRST, each repeat STEP more, never more than CAP.
+# Counting per rule, not per line, keeps a big PR with five print() calls from scoring below a small PR
+# with one real problem.
+READINESS_COST = {"block": (30, 5, 40), "warn": (6, 2, 12), "info": (1, 1, 3)}
+READINESS_BANDS = ((90, "Ready to merge"), (70, "Small fixes needed"), (50, "Needs work"), (0, "Major rework"))
+
+
+def merge_readiness(static: list) -> dict:
+    """Score 0-100 for how ready the change is to merge, from the static findings only.
+
+    The model is left out because its findings change from run to run; the static checks see only the
+    diff, the commit messages and the branch, so the same change always gets the same score. Any block
+    finding caps the score at 49.
+    -> {"score": 62, "band": "Needs work", "costs": [(30, "LF-L01", "block", 1), ...]}"""
+    by_rule = {}
+    for f in static:
+        by_rule.setdefault((f.rule_id, f.severity), []).append(f)
+    costs = []
+    for (rule, sev), found in by_rule.items():
+        first, step, cap = READINESS_COST[sev]
+        costs.append((min(cap, first + step * (len(found) - 1)), rule, sev, len(found)))
+    costs.sort(key=lambda c: (-c[0], SEVERITY_ORDER[c[2]], c[1]))
+    score = max(0, 100 - sum(c[0] for c in costs))
+    blocked = any(c[2] == "block" for c in costs)
+    if blocked:
+        score = min(score, 49)
+        band = "Blocked until the block findings are fixed"
+    else:
+        band = next(name for floor, name in READINESS_BANDS if score >= floor)
+    return {"score": score, "band": band, "costs": costs}
+
+
+def readiness_text(readiness: dict, model: list) -> str:
+    """The Merge readiness section of the review body."""
+    lines = [f"**Merge readiness: {readiness['score']}/100 · {readiness['band']}**"]
+    if readiness["costs"]:
+        lines.append("Points off, biggest first:")
+        for cost, rule, sev, count in readiness["costs"][:5]:
+            lines.append(f"- −{cost} `{rule}` ({sev}, {count} place{'s' if count > 1 else ''})")
+        rest = readiness["costs"][5:]
+        if rest:
+            lines.append(f"- −{sum(c[0] for c in rest)} for {len(rest)} smaller rule(s)")
+    counts = Counter(f.severity for f in model)
+    if counts:
+        flagged = ", ".join(f"{counts[s]} {s}" for s in SEVERITY_ORDER if counts[s])
+        lines.append(f"The model review also flagged {flagged}; check those by hand. They do not change the score.")
+    lines.append("<sub>Scored from the static checks only, so the same change always gets the same score.</sub>")
+    return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------- GitHub PRs
@@ -1150,7 +1206,7 @@ def _no_mentions(text: str) -> str:
     return re.sub(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]*)", r"`\1`", text)
 
 
-def build_github_review(findings, summary, improvements, valid_lines, head_sha, args) -> dict:
+def build_github_review(findings, summary, improvements, valid_lines, head_sha, args, readiness="") -> dict:
     """One comment-only review: a body with the summary and findings off the diff, plus inline comments."""
     label = "lf-review-bot"
     note = (f"_Automated review: static checks from the lanforge-scripts rule book"
@@ -1166,7 +1222,7 @@ def build_github_review(findings, summary, improvements, valid_lines, head_sha, 
         f.end_line = last if last > f.line else 0
     other = [f for f in shown if f not in inline]
 
-    parts = [f"### 🤖 {label}", note]
+    parts = [f"### 🤖 {label}", note] + ([readiness] if readiness else [])
     if not shown:
         parts.append("No comments on this change.")
     if summary:
@@ -1400,7 +1456,9 @@ def review_pull_request(args) -> int:
         raise
     url = out.get("html_url")
     notify.step("post", f"✅ Review posted: {totals}" + (f" · [see the review]({url})" if url else ""), send=False)
-    notify.finish(f"✅ Done. {len(review['comments'])} inline comment(s); the full review is posted below")
+    ready = result["readiness"]
+    notify.finish(f"✅ Done. Merge readiness **{ready['score']}/100** ({ready['band']}); "
+                  f"{len(review['comments'])} inline comment(s) in the review below")
     print(f"\nlf_review_bot: posted {url}")
     return 0
 
