@@ -216,7 +216,7 @@ COND_RE = re.compile(r"^\s*(?:if|elif|while)\s*(\(.*\))\s*:\s*(?:#.*)?$")
 COMMENTED_CODE_RE = re.compile(
     r"^(print\(|logger\.\w+\(|logging\.\w+\(|self\.[\w.]+\s*(=|\()|[\w.\[\]'\"]+\s*=\s*[^=\s]|"
     r"(if|elif|while) .+:$|else:$|for .+ in .+:$|return\s*$|return\s+[\w.\[\]()'\"]+$|import \w|"
-    r"from [\w.]+ import|def \w+\(|class \w+[(:]|time\.sleep\(|exit\(|try:$|except\b.*:$|\w+\(.*\)$)")
+    r"from [\w.]+ import|def \w+\(|class \w+[(:]|time\.sleep\(|exit\(|try:$|except\b.*:$|[\w.]+\(.*\)$)")
 COMMENT_SKIP_RE = re.compile(r"^#(!|\s*(noqa|type:|-\*-|pylint|fmt:|TODO|FIXME|NOTE|XXX))", re.I)
 IP_IN_STRING_RE = re.compile(
     r"[=(,:]\s*[rbfu]?[\"'](?:https?://)?((?:\d{1,3}\.){3}\d{1,3})(?::\d+)?/?[\"']")
