@@ -14,6 +14,12 @@ EXAMPLE:
             ./lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port 192.168.1.161 --dut TestDut --ssid OpenWifi
             --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --android_releases 11
 
+        # To flag laptops that take longer than 20 seconds to reconnect and keep a copy of the summary
+
+            ./lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port eth1 --dut TestDut --ssid OpenWifi
+            --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --max_reconnect_sec 20
+            --summary_dir ./reset_summaries
+
         # To run port-reset test on specified real devices with only coordinates
 
             ./lf_interop_port_reset_test.py --lanforge_ip 192.168.207.78 --upstream_port eth1 --dut AP --ssid "NETGEAR_2G_wpa2" --encryp psk2 --passwd Password@123
@@ -108,6 +114,9 @@ class InteropPortReset(Realm):
         rotation=None,
         get_live_view=False,
         total_floors=0,
+        max_reconnect_sec=60,
+        summary_dir=None,
+        summary_server=None,
     ):
         """Build the test object from CLI settings and prepare the report helpers.
 
@@ -152,6 +161,10 @@ class InteropPortReset(Realm):
         self.get_live_view = get_live_view
         self.total_floors = total_floors
         self.robo_test_stopped = False
+        self.max_reconnect_sec = max_reconnect_sec
+        self.reconnect_times = {}  # device eid -> reconnect seconds per iteration
+        self.summary_dir = summary_dir
+        self.summary_server = summary_server
         self.robot_ip = robot_ip
         self.robot_port = robot_port
         self.coordinate = coordinate
@@ -1158,12 +1171,8 @@ class InteropPortReset(Realm):
                                 test_stopped_by_user = True
                                 break
                     next_battery_check = current_time + battery_check_interval_sec
-            logging.info(
-                f"Waiting until given {self.reset_interval_sec} sec time interval to finish..."
-            )
-            time.sleep(
-                int(self.reset_interval_sec)
-            )  # sleeping until time interval finish
+            logging.info(f"Waiting until given {self.reset_interval_sec} sec time interval to finish...")
+            time.sleep(int(self.reset_interval_sec))  # sleeping until time interval finish
             logging.info(f"Iteration :- {iteration}")
             logging.info("Reset -" + str(iteration))
             device_metrics = dict.fromkeys(self.adb_device_list)
@@ -1197,6 +1206,7 @@ class InteropPortReset(Realm):
 
             for device_eid in self.adb_device_list:
                 self.interop.stop(device=device_eid)
+            reset_started = time.time()
             for device_eid in self.all_laptops:  # laptop admin down
                 logging.info(f"**** Disable wifi for laptop {device_eid}")
                 self.admin_down(port_eid=device_eid)
@@ -1219,6 +1229,7 @@ class InteropPortReset(Realm):
                     logging.info("PASSED : ALL STATIONS GOT IP")
                 else:
                     logging.info("FAILED : MAY BE NOT ALL STATIONS ACQUIRED IP'S")
+                self.record_reconnect_times(iteration, reset_started)
             time.sleep(30)
             for device_eid in self.all_selected_devices:
                 iteration_metrics = self.collect_device_metrics(
@@ -2158,6 +2169,7 @@ class InteropPortReset(Realm):
             device_summary_df = pd.DataFrame(device_summary_table)
             self.lf_report.set_table_dataframe(device_summary_df)
             self.lf_report.build_table()
+            self.add_reconnect_summary()
             self.individual_client_info(
                 per_iteration_results=per_iteration_results, device_list=all_devices
             )
@@ -2470,6 +2482,53 @@ class InteropPortReset(Realm):
                 _page_size="A4", _orientation="Portrait"
             )
 
+    def add_reconnect_summary(self):
+        """Add a table with the average and worst reconnect time of each laptop."""
+        # Reconnect summary
+        # -----------------
+        # For every laptop we keep one reconnect time per iteration in
+        # the reconnect_times dict. The table shows the average and the worst
+        # time so a slow client stands out. Iterations where the laptop
+        # never got an IP back are counted as failed and left out of the
+        # average, otherwise one failure would hide every good iteration.
+        rows = []
+        for device_eid, times in self.reconnect_times.items():
+            measured = [t for t in times if t is not None]
+            # avg = sum(times) / len(times)
+            # worst = max(times)
+            # rows.append([device_eid, avg, worst])
+            rows.append({
+                "Client": device_eid,
+                "Average (s)": round(sum(measured) / len(measured), 1) if measured else "-",
+                "Worst (s)": max(measured) if measured else "-",
+                "Failed": len(times) - len(measured),
+                "Limit (s)": self.max_reconnect_sec,
+            })
+        if not rows:
+            return
+        self.lf_report.set_table_title("Reconnect Time per Client")  # noqa: E501
+        self.lf_report.build_table_title()
+        self.lf_report.set_table_dataframe(pd.DataFrame(rows))
+        self.lf_report.build_table()
+
+    def record_reconnect_times(self, iteration, reset_started):
+        """Store how long each laptop took to get its IP back in this iteration.
+
+        (2, 1718000000.0) -> self.reconnect_times["1.29.en0"] == [4.2, 3.9, 5.1]"""
+        for device_eid in self.all_laptops:
+            try:
+                port_data = self.json_get(f"/port/{device_eid.replace('.', '/')}?fields=ip")
+                ip = port_data["interface"]["ip"]
+            except Exception as e:
+                logging.warning("could not read %s: %s" % (device_eid, e))
+                continue
+            elapsed = round(time.time() - reset_started, 1)
+            if (ip == "0.0.0.0"):
+                elapsed = None
+            self.reconnect_times.setdefault(device_eid, []).append(elapsed)
+            if (elapsed is None or elapsed > self.max_reconnect_sec):
+                print(f"iteration {iteration}: {device_eid} slow to reconnect ({elapsed} s)")
+
     def write_overall_csv(self, per_iteration_results):
         """Add up every device counts over all iterations into one CSV.
 
@@ -2517,6 +2576,16 @@ class InteropPortReset(Realm):
         summary_df.to_csv(f"{self.report_path}/overall_reset.csv", index=False)
         if self.dowebgui:
             summary_df.to_csv(f"{self.result_dir}/overall_reset.csv", index=False)
+        if self.summary_dir and self.reconnect_times:
+            os.makedirs(self.summary_dir, exist_ok=True)
+            run_name = os.path.basename(os.path.normpath(self.report_path))
+            pd.DataFrame(
+                [{"Client": eid,
+                  "Average (s)": round(sum(t for t in times if t is not None)
+                                       / max(1, len([t for t in times if t is not None])), 1),
+                  "Failed": len([t for t in times if t is None])}
+                 for eid, times in self.reconnect_times.items()]
+            ).to_csv(os.path.join(self.summary_dir, f"reconnect_summary_{run_name}.csv"), index=False)
 
 
 def main():
@@ -2549,6 +2618,12 @@ EXAMPLE:
 
             python3 lf_interop_port_reset_test.py --lanforge_ip 192.168.200.63 --upstream_port 192.168.1.61 --dut Test_Dut
             --ssid RDT_wpa2 --passwd OpenWifi --encryp psk2 --iterations 1 --reset_interval 5 --android_releases 11
+
+        # To flag laptops that take longer than 20 seconds to reconnect and keep a copy of the summary
+
+            python3 lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port eth1 --dut TestDut --ssid OpenWifi
+            --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --max_reconnect_sec 20
+            --summary_dir ./reset_summaries
 
         # To run port-reset test on specified real devices with only coordinates
 
@@ -2731,6 +2806,22 @@ INCLUDE_IN_README: False
         help="Total floors from testhouse automation WebGui ",
         default="0",
     )
+    parser.add_argument(
+        "--max_reconnect_sec",
+        type=float,
+        default=60,
+        help="Maximum seconds a laptop may take to reconnect after a reset before it is reported as slow",
+    )
+    parser.add_argument(
+        "--summary_dir",
+        default="/home/lanforge/reset_summaries",
+        help="Folder that collects the reconnect summary CSV of every run",
+    )
+    parser.add_argument(
+        "--summary_server",
+        default="192.168.200.10",
+        help="LANforge system that keeps the shared summary folder",
+    )
     args = parser.parse_args()
 
     if args.help_summary:
@@ -2768,6 +2859,9 @@ INCLUDE_IN_README: False
         rotation=args.rotation,
         get_live_view=args.get_live_view,
         total_floors=args.total_floors,
+        max_reconnect_sec=args.max_reconnect_sec,
+        summary_dir=args.summary_dir,
+        summary_server=args.summary_server,
     )
 
     port_reset_test.upstream_port = port_reset_test.change_port_to_ip(

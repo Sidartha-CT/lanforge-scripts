@@ -12,6 +12,7 @@ if (sys.version_info[0] != 3):
     exit()
 
 logger = logging.getLogger(__name__)
+reconnect_failures = 0
 
 
 # connectivity for Androids
@@ -1299,3 +1300,27 @@ class Laptop():
                 })
 
         return (resources_list)
+
+    # waits until every laptop port in port_list has an IP again after a reset
+    def wait_for_reconnect(self, port_list=[], timeout=60,
+                           poll_interval=2, skip_ports=()):
+        global reconnect_failures
+        start = time.time()
+        pending = [p for p in port_list if p not in skip_ports]
+        while pending:
+            if time.time() - start > timeout:
+                logger.error('Ports did not reconnect in %d sec: %s' % (timeout, pending))
+                reconnect_failures += len(pending)
+                exit(1)
+            for port in list(pending):
+                shelf, resource, name = port.split('.')
+                url = 'http://{}:{}/port/{}/{}/{}'.format(self.lanforge_ip, self.port, shelf, resource, name)
+                try:
+                    data = requests.get(url, timeout=5).json()['interface']
+                    if data['ip'] not in ('0.0.0.0', ''):
+                        pending.remove(port)
+                except:
+                    logger.warning('could not read port %s' % port)
+                    continue
+            time.sleep(poll_interval)
+        return time.time() - start
