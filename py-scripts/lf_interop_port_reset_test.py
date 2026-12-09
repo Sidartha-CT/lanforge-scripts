@@ -14,6 +14,12 @@ EXAMPLE:
             ./lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port 192.168.1.161 --dut TestDut --ssid OpenWifi
             --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --android_releases 11
 
+        # To flag laptops that take longer than 20 seconds to reconnect and keep a copy of the summary
+
+            ./lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port eth1 --dut TestDut --ssid OpenWifi
+            --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --max_reconnect_sec 20
+            --summary_dir ./reset_summaries
+
         # To run port-reset test on specified real devices with only coordinates
 
             ./lf_interop_port_reset_test.py --lanforge_ip 192.168.207.78 --upstream_port eth1 --dut AP --ssid "NETGEAR_2G_wpa2" --encryp psk2 --passwd Password@123
@@ -2606,6 +2612,12 @@ EXAMPLE:
 
             python3 lf_interop_port_reset_test.py --lanforge_ip 192.168.200.63 --upstream_port 192.168.1.61 --dut Test_Dut
             --ssid RDT_wpa2 --passwd OpenWifi --encryp psk2 --iterations 1 --reset_interval 5 --android_releases 11
+
+        # To flag laptops that take longer than 20 seconds to reconnect and keep a copy of the summary
+
+            python3 lf_interop_port_reset_test.py --lanforge_ip 192.168.200.192 --upstream_port eth1 --dut TestDut --ssid OpenWifi
+            --passwd OpenWifi --encryp psk2 --iterations 10 --reset_interval 5 --max_reconnect_sec 20
+            --summary_dir ./reset_summaries
 
         # To run port-reset test on specified real devices with only coordinates
 
