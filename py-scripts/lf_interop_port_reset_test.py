@@ -2792,7 +2792,7 @@ INCLUDE_IN_README: False
         "--max_reconnect_sec",
         type=float,
         default=60,
-        help="Maximum seconds a laptop may take to reconect after a reset before it is reported as slow",
+        help="Maximum seconds a laptop may take to reconnect after a reset before it is reported as slow",
     )
     parser.add_argument(
         "--summary_dir",
