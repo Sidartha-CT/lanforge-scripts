@@ -558,14 +558,50 @@ def build_prompt(files, message, static, rules_md, lenses) -> tuple:
     return system, user
 
 
+RETRY_WAITS = (10, 20)  # seconds before the 2nd and 3rd try when the model server is down or busy
+
+
 def _http_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+    """POST PAYLOAD as JSON and return the JSON reply.
+
+    A 5xx reply or a refused connection is tried again after 10 s and 20 s: model servers such as Xkiro
+    have short outages. A timeout is not retried, since one try can already take minutes."""
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json", **headers})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {exc.read().decode(errors='replace')[:300]}")
+    for wait in RETRY_WAITS + (None,):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            body = " ".join(exc.read().decode(errors="replace").split())[:300]
+            error = RuntimeError(f"HTTP {exc.code} from {url}: {body}")
+            if exc.code < 500:
+                raise error
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise
+            error = RuntimeError(f"could not reach {url}: {exc.reason}")
+        if wait is None:
+            raise error
+        print(f"lf_review_bot: {error}; trying again in {wait}s", file=sys.stderr)
+        time.sleep(wait)
+
+
+def _failure_reason(exc: Exception, llm: str) -> str:
+    """A short reason for the PR status comment: 'failed: HTTP 521, the xkiro server is down'."""
+    text = str(exc)
+    code = re.search(r"HTTP (\d{3})\b", text)
+    if code:
+        n = int(code.group(1))
+        why = {401: "the API key was rejected", 403: "the API key is not allowed to use this model",
+               404: "the model or URL was not found", 429: "the rate limit was reached"}.get(
+            n, f"the {llm} server is down or overloaded" if n >= 500 else "")
+        return f"failed: HTTP {n}" + (f", {why}" if why else "")
+    if isinstance(exc, TimeoutError) or "timed out" in text:
+        return "failed: no answer before the timeout (--timeout)"
+    if "could not reach" in text:
+        return f"failed: could not reach the {llm} server"
+    return f"failed: {text[:120]}"
 
 
 def _parse_json(text: str) -> dict:
@@ -1336,7 +1372,7 @@ def post_review(repo: str, n: int, token: str, review: dict) -> dict:
 def ask_reviewers(targets, ctx, pr_text, static, args, progress=None) -> dict:
     """Ask the model for each reviewer, all at once, printing progress as it goes.
 
-    Returns {target: (findings, summary, improvements)} on success, or {target: "failed"/"was not run"}.
+    Returns {target: (findings, summary, improvements)} on success, or {target: "failed: <why>"/"was not run"}.
     PROGRESS, if given, is called every few seconds with how long the model has been working.
     """
     running, lock, stop = {}, threading.Lock(), threading.Event()
@@ -1362,7 +1398,7 @@ def ask_reviewers(targets, ctx, pr_text, static, args, progress=None) -> dict:
             match = re.search(r"HTTP (401|403|429)\b", str(exc))
             if match:
                 refused.append(match.group(0))
-            return target, "failed"
+            return target, _failure_reason(exc, args.llm)
         finally:
             with lock:
                 running.pop(target, None)
