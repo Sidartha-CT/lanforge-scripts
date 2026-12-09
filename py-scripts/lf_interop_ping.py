@@ -645,6 +645,48 @@ class Ping(Realm):
         colors = {'PASS': '#1a7a2e', 'FAIL': '#e53935'}
         return [f"<span style='color:{colors.get(status, '#e53935')}; font-weight:700;'>{status}</span>" for status in statuses]
 
+    VERDICT_COLUMNS = ['Port', 'Wireless Client', 'Packet Loss %', 'Packet Loss Status', 'Average RTT (ms)', 'RTT Status', 'Verdict']
+
+    def write_verdict_csv(self, report_path, ports, client_names, packet_loss):
+        """Write each client's pass/fail verdict to ping_verdict.csv in report_path and log a summary.
+
+        A client fails when it fails any criterion that was set: packet loss (--expected_passfail_value
+        or --device_csv_name) or average RTT (--max_avg_rtt). Nothing is written when no criterion was set.
+        Returns the file path, or None.
+        """
+        if not self.pass_fail_list and not self.rtt_pass_fail_list:
+            return None
+        clients = len(ports)
+        loss_statuses = self.pass_fail_list or [''] * clients
+        rtt_statuses = self.rtt_pass_fail_list or [''] * clients
+        rows = []
+        for port, name, loss, avg_rtt, loss_status, rtt_status in zip(
+                ports, client_names, packet_loss, self.device_avg, loss_statuses, rtt_statuses):
+            rows.append({
+                'Port': port,
+                'Wireless Client': name,
+                'Packet Loss %': f'{loss:.2f}',
+                'Packet Loss Status': loss_status,
+                'Average RTT (ms)': avg_rtt,
+                'RTT Status': rtt_status,
+                'Verdict': 'FAIL' if 'FAIL' in (loss_status, rtt_status) else 'PASS',
+            })
+        if not rows:
+            logger.warning("No client results to write to ping_verdict.csv")
+            return None
+        path = os.path.join(report_path, 'ping_verdict.csv')
+        with open(path, 'w', newline='') as verdict_file:
+            writer = csv.DictWriter(verdict_file, fieldnames=self.VERDICT_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        failed = [row['Port'] for row in rows if row['Verdict'] == 'FAIL']
+        if failed:
+            logger.warning(f"{len(failed)} of {len(rows)} client(s) failed the pass/fail criteria: {', '.join(failed)}")
+        else:
+            logger.info(f"All {len(rows)} client(s) passed the pass/fail criteria")
+        logger.info(f"Per-client verdicts written to {path}")
+        return path
+
     def generate_remarks(self, station_ping_data):
         remarks = []
 
@@ -1337,6 +1379,8 @@ class Ping(Realm):
         else:
             report.set_table_dataframe(dataframe)
             report.rating_build_table('Rating', rating_colors)
+
+        self.write_verdict_csv(report_path_date_time, ports, client_names, scores['loss'])
 
         # only show the NA caveat when at least one device actually has NA latency
         if ('NA' in self.device_min):
