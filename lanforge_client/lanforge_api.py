@@ -544,7 +544,7 @@ class BaseLFJsonRequest:
             if self.session_instance.get_timeout_sec():
                 connection_timeout_sec = self.session_instance.get_timeout_sec()
             else:
-                connection_timeout_sec = 120
+                connection_timeout_sec = 300  # interop devices are slow to answer after a reboot
         if connection_timeout_sec:
             myrequest.timeout = connection_timeout_sec
 

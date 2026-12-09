@@ -211,6 +211,33 @@ class Android():
         loop = asyncio.get_event_loop()
         tasks = [loop.run_in_executor(None, self.post_data, self.post_url, data) for data in data_list]
 
+    # reboot the devices and wait for them to come back
+    def reboot_and_wait(self, port_list=[], timeout=120):
+        if port_list == []:
+            logger.info('Port list is empty')
+            return
+        serials = []
+        for port_data in port_list:
+            shelf, resource, serial, *extra = port_data
+            data = {
+                'shelf': 1,
+                'resource': self.get_adb_resource_lf(serial),
+                'adb_id': serial,
+                'key': 8,
+                'adb_cmd': 'reboot'
+            }
+            self.post_data(self.post_url, data)
+            serials.append(serial)
+        start = time.time()
+        while time.time() - start < timeout:
+            online = [device for device in self.get_adb_data() if device['phantom'] == False]
+            if len(online) == len(serials):
+                logger.info('All devices are back after reboot')
+                return True
+            time.sleep(5)
+        logger.error('Devices did not come back after reboot: {}'.format(serials))
+        exit(1)
+
     def get_adb_resource_lf(self, serial):
         """
             Determine which LANforge (Manager LANforge / Resource LANforge)
