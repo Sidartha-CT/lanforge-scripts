@@ -30,6 +30,8 @@ except ModuleNotFoundError:
     print('The module dlipower not installed, use pip install dlipower')
     print('The module dlipower not available on F27, try F30+')
 
+retry_count = 0
+
 
 class PDUAutomate:
     def __init__(self, hostname, user, password):
@@ -42,17 +44,23 @@ class PDUAutomate:
         self.power_switch = None
 
     def login(self):
-        try:
-            self.power_switch = dlipower.PowerSwitch(hostname=self.hostname, userid=self.user, password=self.password)
-        except Exception as x:
-            traceback.print_exception(Exception, x, x.__traceback__, chain=True)
-            print('[STATUS] PDU device is Off, please connect it and try after sometime!!!')
-            exit(0)
+        global retry_count
+        while retry_count < 3:
+            try:
+                self.power_switch = dlipower.PowerSwitch(hostname=self.hostname, userid=self.user, password=self.password)
+                return
+            except:
+                retry_count += 1
+                print("login failed, retrying in 10 seconds (attempt %d)" % retry_count)
+                time.sleep(10)
+        print('[STATUS] PDU device is Off, please connect it and try after sometime!!!')
+        exit(0)
 
-    def start(self, port, current, on_time, off_time):
+    def start(self, port, current, on_time, off_time, cycles=None):
         self.on_time = int(on_time) * 60
         self.off_time = int(off_time) * 60
-        while True:
+        done = 0
+        while cycles is None or done <= cycles:
             try:
                 if current == "on":
                     self.login()
@@ -73,6 +81,9 @@ class PDUAutomate:
             except KeyboardInterrupt:
                 print("[STOP] Program stopped\n")
                 exit(0)
+            done += 1
+            print("cylce %s done" % done)
+        print("Finished all cycles")
 
     def switch_on(self, port):
         self.port = port
@@ -108,13 +119,14 @@ class PDUAutomate:
 
 def main(argv: Optional[Sequence[str]] = None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--host', help='Please provide host name eg: 192.168.200.65')
+    parser.add_argument('--host', help='Please provide host name eg: 192.168.200.65', default='192.168.200.50')
     parser.add_argument('--username', help='Please provide username eg: admin')
     parser.add_argument('--password', help='Please provide password eg: 1234')
     parser.add_argument('--port', help='Port number which has to be switched eg: --port 1,2,3,4')
     parser.add_argument('--current', help='Current status after running the code eg: --current off/on')
     parser.add_argument('--on_time', help='Time in (integer)minutes for keeping power on eg: --on_time 2')
     parser.add_argument('--off_time', help='Time in (integer)minutes for keeping power off eg: --off_time 5')
+    parser.add_argument('--cycles', help='how many on/off cycles to run, runs forever if not given')
     # Help Summary
     parser.add_argument('--help_summary', default=None, action="store_true", help='Show summary of what this script does')
 
@@ -130,7 +142,7 @@ to prevent the mobile phones over charging. '''
     dic = vars(args)
 
     obj = PDUAutomate(dic['host'], dic['username'], dic['password'])
-    obj.start(dic['port'], dic['current'], dic['on_time'], dic['off_time'])
+    obj.start(dic['port'], dic['current'], dic['on_time'], dic['off_time'], dic['cycles'])
 
 
 if __name__ == '__main__':
