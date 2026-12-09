@@ -65,9 +65,11 @@ class PDUAutomate:
                 if current == "on":
                     self.login()
                     self.switch_on(port)
+                    self.print_status()
                     time.sleep(self.on_time)
                     self.login()
                     self.switch_off(port)
+                    self.print_status()
                     time.sleep(self.off_time)
                 elif current == "off":
                     self.login()
@@ -114,7 +116,9 @@ class PDUAutomate:
                 outlet.state = 'OFF'
 
     def print_status(self):
-        print("[STATUS] ", self.power_switch)
+        # print(self.power_switch.statuslist())
+        # for outlet in self.power_switch: print(outlet)
+        print("[STATUS] %s" % self.power_switch)
 
 
 def main(argv: Optional[Sequence[str]] = None):
