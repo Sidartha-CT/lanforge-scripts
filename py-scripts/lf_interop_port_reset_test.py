@@ -1165,12 +1165,8 @@ class InteropPortReset(Realm):
                                 test_stopped_by_user = True
                                 break
                     next_battery_check = current_time + battery_check_interval_sec
-            logging.info(
-                f"Waiting until given {self.reset_interval_sec} sec time interval to finish..."
-            )
-            time.sleep(
-                int(self.reset_interval_sec)
-            )  # sleeping until time interval finish
+            logging.info(f"Waiting until given {self.reset_interval_sec} sec time interval to finish...")
+            time.sleep(int(self.reset_interval_sec))  # sleeping until time interval finish
             logging.info(f"Iteration :- {iteration}")
             logging.info("Reset -" + str(iteration))
             device_metrics = dict.fromkeys(self.adb_device_list)
@@ -2574,6 +2570,16 @@ class InteropPortReset(Realm):
         summary_df.to_csv(f"{self.report_path}/overall_reset.csv", index=False)
         if self.dowebgui:
             summary_df.to_csv(f"{self.result_dir}/overall_reset.csv", index=False)
+        if self.summary_dir and self.reconnect_times:
+            os.makedirs(self.summary_dir, exist_ok=True)
+            run_name = os.path.basename(os.path.normpath(self.report_path))
+            pd.DataFrame(
+                [{"Client": eid,
+                  "Average (s)": round(sum(t for t in times if t is not None)
+                                       / max(1, len([t for t in times if t is not None])), 1),
+                  "Failed": len([t for t in times if t is None])}
+                 for eid, times in self.reconnect_times.items()]
+            ).to_csv(os.path.join(self.summary_dir, f"reconnect_summary_{run_name}.csv"), index=False)
 
 
 def main():
