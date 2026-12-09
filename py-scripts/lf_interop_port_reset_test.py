@@ -2163,6 +2163,7 @@ class InteropPortReset(Realm):
             device_summary_df = pd.DataFrame(device_summary_table)
             self.lf_report.set_table_dataframe(device_summary_df)
             self.lf_report.build_table()
+            self.add_reconnect_summary()
             self.individual_client_info(
                 per_iteration_results=per_iteration_results, device_list=all_devices
             )
@@ -2474,6 +2475,35 @@ class InteropPortReset(Realm):
             self.lf_report.write_pdf_with_timestamp(
                 _page_size="A4", _orientation="Portrait"
             )
+
+    def add_reconnect_summary(self):
+        """Add a table with the average and worst reconnect time of each laptop."""
+        # Reconnect summary
+        # -----------------
+        # For every laptop we keep one reconnect time per iteration in
+        # the reconnect_times dict. The table shows the average and the worst
+        # time so a slow client stands out. Iterations where the laptop
+        # never got an IP back are counted as failed and left out of the
+        # average, otherwise one failure would hide every good iteration.
+        rows = []
+        for device_eid, times in self.reconnect_times.items():
+            measured = [t for t in times if t is not None]
+            # avg = sum(times) / len(times)
+            # worst = max(times)
+            # rows.append([device_eid, avg, worst])
+            rows.append({
+                "Client": device_eid,
+                "Average (s)": round(sum(measured) / len(measured), 1) if measured else "-",
+                "Worst (s)": max(measured) if measured else "-",
+                "Failed": len(times) - len(measured),
+                "Limit (s)": self.max_reconnect_sec,
+            })
+        if not rows:
+            return
+        self.lf_report.set_table_title("Reconnect Time per Client")  # noqa: E501
+        self.lf_report.build_table_title()
+        self.lf_report.set_table_dataframe(pd.DataFrame(rows))
+        self.lf_report.build_table()
 
     def record_reconnect_times(self, iteration, reset_started):
         """Store how long each laptop took to get its IP back in this iteration.
