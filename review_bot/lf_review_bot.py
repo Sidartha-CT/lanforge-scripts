@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -39,7 +40,6 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -805,6 +805,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"server for vllm/xkiro (default: $LF_REVIEW_URL, else {VLLM_URL} for vllm)")
     p.add_argument("--min-severity", choices=["block", "warn", "info"],
                    help="lowest severity to show: block, warn (default) or info (everything)")
+    p.add_argument("--status-every", type=int, default=30, metavar="SECONDS",
+                   help="with --post-pr --yes: post a PR comment when the review starts, update it every SECONDS "
+                        "while the model works, and mark it complete at the end (default: 30; 0 turns it off)")
     p.add_argument("--report", metavar="FILE",
                    help="where to write the review as Markdown with diff snippets (default: "
                         "review_bot/reports/<branch>.md or pr-N.md; 'none' to skip)")
@@ -935,27 +938,40 @@ def commit_checks(commits: list) -> list:
     return out
 
 
-def run_review(head: str, status: dict, target: str, about: str, args) -> dict:
+def run_review(head: str, status: dict, target: str, about: str, args, notify=None) -> dict:
     """Review merge-base..HEAD the same way before the PR (--pr-to) and after it (--post-pr).
 
     Static checks run on the combined diff, the one GitHub shows; commit-message checks run per commit;
     branch checks look at rebase state, merge and fixup commits; then one model review sees the whole
-    change with every commit message.
+    change with every commit message. NOTIFY, if given, is the PR status comment to keep up to date.
     """
     base = status["base"]
     files = load_change(head, context=3, base=base, paths=args.paths)[0]
     skipped = {r.strip() for r in args.skip.split(",") if r.strip()}
     static = static_review(files) + commit_checks(status["ahead"]) + branch_findings(status, target)
     static = [f for f in static if f.rule_id not in skipped]
+    if notify:
+        notify.step("static", f"✅ Static checks: {len(static)} finding(s) in {len(files)} file(s)")
     found, summary, improvements = [], "", []
     if args.llm != "off" and files:
         log = "\n\n".join(git("log", "-1", "--format=%h %B", sha).strip() for sha in status["ahead"])
         ctx = load_change(head, context=10, base=base, paths=args.paths)[0]
-        answer = ask_reviewers(["model"], ctx, f"{about}\n\nCommits:\n{log}", static, args)["model"]
+        if notify:
+            notify.step("model", f"⏳ Model review ({args.llm}): running")
+        t0 = time.monotonic()
+        answer = ask_reviewers(["model"], ctx, f"{about}\n\nCommits:\n{log}", static, args,
+                               progress=notify.progress if notify else None)["model"]
         if isinstance(answer, str):  # why it failed or was not asked
             summary = f"The {args.llm} model review {answer}, so this review has the static checks only."
+            if notify:
+                notify.step("model", f"⚠️ Model review ({args.llm}): {answer}; this review has the static checks only")
         else:
             found, summary, improvements = answer
+            if notify:
+                notify.step("model", f"✅ Model review ({args.llm}): {len(found)} finding(s) in "
+                                     f"{time.monotonic() - t0:.0f}s")
+    elif notify:
+        notify.step("model", "➖ Model review: off (static checks only)")
     keys = {(f.file, f.line, f.rule_id) for f in static}
     found = [f for f in found if (f.file, f.line, f.rule_id) not in keys and f.rule_id not in skipped]
     return {"files": files, "findings": static + found, "summary": summary, "improvements": improvements}
@@ -1098,6 +1114,78 @@ def build_github_review(findings, summary, improvements, valid_lines, head_sha, 
             "comments": comments, "_clean": not shown, "_inline": inline}
 
 
+STATUS_MARKER = "<!-- lf-review-bot:status -->"
+
+
+def _run_url() -> str:
+    """Link to this GitHub Actions run, or '' outside Actions."""
+    parts = [os.environ.get(k) for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")]
+    return f"{parts[0]}/{parts[1]}/actions/runs/{parts[2]}" if all(parts) else ""
+
+
+class StatusComment:
+    """One PR comment telling reviewers the review started, is still running, and finished.
+
+    Posted once and then edited in place, so it never floods the PR: every step updates it, and while
+    the model works it is refreshed every --status-every seconds. Only with --post-pr --yes and a token.
+    A status comment that cannot be posted or edited is logged and never stops the review.
+    """
+
+    def __init__(self, repo: str, n: int, token: str | None, head_sha: str, commits: int, args):
+        self.repo, self.n, self.token = repo, n, token
+        self.enabled = bool(token) and args.yes and args.status_every > 0
+        self.every = args.status_every
+        self.head, self.commits, self.llm = head_sha[:7], commits, args.llm
+        self.t0 = time.monotonic()
+        self.started_at = time.strftime("%H:%M UTC", time.gmtime())
+        self.steps = {}  # step name -> line, in the order they started
+        self.comment_id = None
+        self.edited = 0.0
+        self.lock = threading.Lock()
+
+    def _send(self, headline: str) -> None:
+        run = _run_url()
+        lines = "\n".join(f"- {line}" for line in self.steps.values())
+        body = (f"{STATUS_MARKER}\n### 🤖 lf-review-bot · {headline}\n\n"
+                f"Commit `{self.head}` · {self.commits} commit(s) · model review: {self.llm}\n\n{lines}\n\n"
+                f"<sub>Started {self.started_at}, {time.monotonic() - self.t0:.0f}s ago"
+                + (f" · [workflow run]({run})" if run else "") + "</sub>")
+        try:
+            if self.comment_id is None:
+                self.comment_id = github("POST", f"/repos/{self.repo}/issues/{self.n}/comments", self.token,
+                                         {"body": body})["id"]
+            else:
+                github("PATCH", f"/repos/{self.repo}/issues/comments/{self.comment_id}", self.token, {"body": body})
+            self.edited = time.monotonic()
+        except (RuntimeError, KeyError, TypeError) as exc:
+            print(f"lf_review_bot: status comment not updated ({exc}); the review goes on", file=sys.stderr)
+            self.enabled = False
+
+    def step(self, name: str, line: str, headline: str = "⏳ reviewing", send: bool = True) -> None:
+        """Set the line for step NAME and update the comment (send=False: only remember it for the next update)."""
+        if not self.enabled:
+            return
+        with self.lock:
+            self.steps[name] = line
+            if send:
+                self._send(headline)
+
+    def start(self) -> None:
+        self.step("static", "⏳ Static checks: running", "⏳ review started")
+
+    def progress(self, seconds: float) -> None:
+        """Called while the model works; refreshes the comment at most every --status-every seconds."""
+        if self.enabled and time.monotonic() - self.edited >= self.every:
+            self.step("model", f"⏳ Model review ({self.llm}): still running, {seconds:.0f}s so far",
+                      "⏳ still reviewing")
+
+    def finish(self, line: str) -> None:
+        self.step("done", line, f"✅ review complete in {time.monotonic() - self.t0:.0f}s")
+
+    def fail(self, line: str) -> None:
+        self.step("done", line, "❌ review stopped")
+
+
 def post_review(repo: str, n: int, token: str, review: dict) -> dict:
     """POST one review. If GitHub rejects an inline position (HTTP 422), move the comments into the body."""
     review = {k: v for k, v in review.items() if not k.startswith("_")}
@@ -1111,12 +1199,13 @@ def post_review(repo: str, n: int, token: str, review: dict) -> dict:
     return github("POST", f"/repos/{repo}/pulls/{n}/reviews", token, review)
 
 
-def ask_reviewers(targets, ctx, pr_text, static, args) -> dict:
-    """Ask the model for each reviewer, up to --jobs at a time, printing progress as it goes.
+def ask_reviewers(targets, ctx, pr_text, static, args, progress=None) -> dict:
+    """Ask the model for each reviewer, all at once, printing progress as it goes.
 
     Returns {target: (findings, summary, improvements)} on success, or {target: "failed"/"was not run"}.
+    PROGRESS, if given, is called every few seconds with how long the model has been working.
     """
-    answers, running, lock, stop = {}, {}, threading.Lock(), threading.Event()
+    running, lock, stop = {}, threading.Lock(), threading.Event()
     refused = []  # a 401/403/429 means the remaining reviewers would fail the same way
 
     def label(target):
@@ -1145,24 +1234,35 @@ def ask_reviewers(targets, ctx, pr_text, static, args) -> dict:
                 running.pop(target, None)
 
     def heartbeat():
-        while not stop.wait(20):
+        printed = time.monotonic()
+        while not stop.wait(5):
             with lock:
                 now = time.monotonic()
                 busy = ", ".join(f"{label(t)} {now - t0:.0f}s" for t, t0 in running.items())
-            if busy:
+                longest = max((now - t0 for t0 in running.values()), default=0)
+            if busy and now - printed >= 20:
                 print(f"lf_review_bot: still working: {busy}", file=sys.stderr)
+                printed = now
+            if busy and progress:
+                progress(longest)
 
-    jobs = len(targets)
-    if jobs > 1:
-        print(f"lf_review_bot: {len(targets)} reviewer(s), {jobs} at a time", file=sys.stderr)
+    if len(targets) > 1:
+        print(f"lf_review_bot: {len(targets)} reviewers at once", file=sys.stderr)
     beat = threading.Thread(target=heartbeat, daemon=True)
     beat.start()
+    # Daemon threads and short joins: a cancel (SIGINT/SIGTERM) or Ctrl-C stops the run at once,
+    # instead of waiting for a slow model call to time out.
+    results = {}
+    workers = [threading.Thread(target=lambda t=target: results.update([one(t)]), daemon=True) for target in targets]
     try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            answers = dict(pool.map(one, targets))
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            while worker.is_alive():
+                worker.join(0.5)
     finally:
         stop.set()
-    return answers
+    return {target: results.get(target, "was not run") for target in targets}
 
 
 def review_pull_request(args) -> int:
@@ -1185,26 +1285,45 @@ def review_pull_request(args) -> int:
     git("fetch", "--quiet", f"https://github.com/{repo}.git",
         f"+refs/pull/{n}/head:refs/lf-review/pr-{n}", f"+refs/heads/{base_ref}:refs/lf-review/pr-{n}-base")
     status = branch_status(f"refs/lf-review/pr-{n}-base", head_sha)
-    about = f"Pull request #{n}: {pr['title']}\n\n{(pr.get('body') or '').strip()}"
-    result = run_review(head_sha, status, f"origin/{base_ref}", about, args)
-    title = f"lf-review-bot: {repo}#{n} {pr['head']['ref']} -> {base_ref}, {len(status['ahead'])} commit(s)"
-    review = show_review(title, result, head_sha, args, f"pr-{n}")
-
-    if review["_clean"] and args.skip_clean:
-        print("\nlf_review_bot: no comments, so nothing posted (--skip-clean)")
-        return 0
-    if not args.yes:
-        print(f"\nlf_review_bot: dry run; nothing posted. Add --yes to post this review to {repo}#{n}.")
-        return 0
-    if not token:
-        print("lf_review_bot: set GITHUB_TOKEN to post", file=sys.stderr)
-        return 1
+    notify = StatusComment(repo, n, token, head_sha, len(status["ahead"]), args)
+    notify.start()
+    # Actions stops a run with SIGTERM when a newer push cancels it; turn that into an exit we can report
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        out = post_review(repo, n, token, review)
-    except RuntimeError as exc:
-        print(f"lf_review_bot: could not post the review: {exc}", file=sys.stderr)
-        return 1
-    print(f"\nlf_review_bot: posted {out.get('html_url')}")
+        about = f"Pull request #{n}: {pr['title']}\n\n{(pr.get('body') or '').strip()}"
+        result = run_review(head_sha, status, f"origin/{base_ref}", about, args, notify=notify)
+        title = f"lf-review-bot: {repo}#{n} {pr['head']['ref']} -> {base_ref}, {len(status['ahead'])} commit(s)"
+        review = show_review(title, result, head_sha, args, f"pr-{n}")
+        counts = Counter(f.severity for f in result["findings"])
+        totals = ", ".join(f"{counts[s]} {s}" for s in SEVERITY_ORDER if counts[s]) or "no findings"
+
+        if review["_clean"] and args.skip_clean:
+            print("\nlf_review_bot: no comments, so nothing posted (--skip-clean)")
+            notify.finish("✅ No comments on this change, so no review was posted")
+            return 0
+        if not args.yes:
+            print(f"\nlf_review_bot: dry run; nothing posted. Add --yes to post this review to {repo}#{n}.")
+            return 0
+        if not token:
+            print("lf_review_bot: set GITHUB_TOKEN to post", file=sys.stderr)
+            return 1
+        notify.step("post", "⏳ Posting the review")
+        try:
+            out = post_review(repo, n, token, review)
+        except RuntimeError as exc:
+            print(f"lf_review_bot: could not post the review: {exc}", file=sys.stderr)
+            notify.fail(f"❌ Could not post the review: {str(exc)[:200]}")
+            return 1
+    except (SystemExit, KeyboardInterrupt):
+        notify.fail("⏹️ Cancelled: a newer push or a manual cancel stopped this run")
+        raise
+    except BaseException as exc:
+        notify.fail(f"❌ {type(exc).__name__}: {str(exc)[:200]}")
+        raise
+    url = out.get("html_url")
+    notify.step("post", f"✅ Review posted: {totals}" + (f" · [see the review]({url})" if url else ""), send=False)
+    notify.finish(f"✅ Done. {len(review['comments'])} inline comment(s); the full review is posted below")
+    print(f"\nlf_review_bot: posted {url}")
     return 0
 
 

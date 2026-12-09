@@ -51,6 +51,10 @@ python3 review_bot/lf_review_bot.py --post-pr <PR number> --llm xkiro --yes --re
   before the PR does not come back after it.
 - The review is comment-only. It never approves or requests changes. It has inline comments on the
   changed lines and a summary. The same review is on the run's summary page and saved as an artifact.
+- While it works, it keeps one **status comment** on the PR up to date, so reviewers know a review is
+  coming: ⏳ *review started* → ⏳ *still reviewing* (refreshed every 30 s while the model works) →
+  ✅ *review complete* with the totals and a link to the review. It says ❌ when the run fails and ⏹️ when a
+  newer push cancels it. `--status-every SECONDS` changes the interval; `--status-every 0` turns it off.
 - It runs on GitHub's own runners (`ubuntu-latest`): Xkiro is a public API. Only `--llm vllm` needs a
   self-hosted runner in the lab network, because GitHub cannot reach `10.28.3.173`.
 
